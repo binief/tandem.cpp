@@ -1,3 +1,4 @@
+#include <strings.h>
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2627,9 +2628,25 @@ void llama_model_base::load_tensors_draft_vocab() {
     const int64_t n = (int64_t) ids.size();
     GGML_ASSERT(n > 0);
 
+    // LLAMA_MTP_DRAFT_TYPE=<ggml type name, e.g. q4_K>: requantize the draft head rows (fewer bytes per draft step; the target
+    // still verifies every token, so only which tokens get drafted can change)
+    ggml_type dtype = output->type;
+    if (const char * te = getenv("LLAMA_MTP_DRAFT_TYPE"); te && *te && strcmp(te, "0") != 0) {
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            const char * nm = ggml_type_name((ggml_type) t);
+            if (nm != nullptr && strcasecmp(nm, te) == 0) { dtype = (ggml_type) t; break; }
+        }
+        if (dtype == output->type && strcasecmp(ggml_type_name(output->type), te) != 0) {
+            throw std::runtime_error(format("LLAMA_MTP_DRAFT_TYPE: unknown type %s", te));
+        }
+        if (output->ne[0] % ggml_blck_size(dtype) != 0 || ggml_get_type_traits(output->type)->to_float == nullptr) {
+            throw std::runtime_error(format("LLAMA_MTP_DRAFT_TYPE: cannot convert %s rows of %lld to %s", ggml_type_name(output->type),
+                (long long) output->ne[0], te));
+        }
+    }
     ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr ctx { ggml_init(ip) };
-    output_draft     = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], n);
+    output_draft     = ggml_new_tensor_2d(ctx.get(), dtype, output->ne[0], n);
     output_draft_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
     ggml_set_name(output_draft, "output_draft.weight");
     ggml_set_name(output_draft_ids, "output_draft.ids");
@@ -2643,6 +2660,17 @@ void llama_model_base::load_tensors_draft_vocab() {
     std::vector<uint8_t> data(n*row);
     for (int64_t i = 0; i < n; ++i) {
         ggml_backend_tensor_get(output, data.data() + i*row, (size_t) ids[i]*row, row);
+    }
+    if (dtype != output->type) {
+        const int64_t ne0 = output->ne[0];
+        std::vector<float> f32(n*ne0);
+        const auto * tr = ggml_get_type_traits(output->type);
+        for (int64_t i = 0; i < n; ++i) {
+            tr->to_float(data.data() + i*row, f32.data() + i*ne0, ne0);
+        }
+        std::vector<uint8_t> q(ggml_row_size(dtype, ne0)*n);
+        ggml_quantize_chunk(dtype, f32.data(), q.data(), 0, n, ne0, nullptr);
+        data.swap(q);
     }
     ggml_backend_tensor_set(output_draft, data.data(), 0, data.size());
     ggml_backend_tensor_set(output_draft_ids, ids.data(), 0, n*sizeof(int32_t));

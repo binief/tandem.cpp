@@ -3,6 +3,25 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.7.0 (2026-12-14)
+
+- **Faster decode when part of the model runs on the CPU.** The GPU now keeps the experts that are used most often, not the
+  ones used last. Qwen4-35B, 8 GB card + 32 GB: +20%; DeepSeek-V4.1 IQ2_XS, RTX 5090 + 128 GB: +5%.
+  `LLAMA_MOE_VRAM_RULE=lru` gives the old behaviour.
+- **Qwen4-35B: Qwen's new MTP head (Dec 7) and a smaller draft head.** The new head drafts better (+16% decode on a 16 GB
+  card); if you downloaded yours before Dec 7, download it again (`tandem-run.py` warns you). The draft head now takes less
+  GPU memory, which leaves more room for experts (+3%). 16 GB card + 64 GB: 274 tok/s (Strata v0.2.30: 253); with 16 GB of
+  RAM: 266 (Strata 111); 8 GB card + 16 GB: 85 (Strata 20).
+- **Long prompts start sooner when RAM is tight.** Qwen4-35B, 16 GB card + 16 GB RAM, 16k-token prompt: 22.6 → 11.6 s.
+  `LLAMA_MOE_ARENA_TRIM=0` gives the old behaviour.
+- **No more occasional slow runs.** About one run in four of Qwen3.8 on an RTX 5090 stayed on a slower path for the whole run;
+  that no longer happens (+3.4% on average). `LLAMA_MOE_GATE_START=1` gives the old behaviour.
+- **Faster GPU kernels for Qwen4-35B**, with the same output: each decode step 3.5% shorter.
+- **Fix: 32k-token prompts on 8 GB cards** ran out of memory in v0.6.1; they now run.
+
+Older models, re-checked against v0.6.1 the same day (decode tok/s): Qwen3.8 IQ3_S 79.0 → 82.3 (16 GB card + 64 GB), 189.4 →
+191.2 (RTX 5090), 66.7 → 68.4 (RX 7900 XTX); DeepSeek-V4.1 IQ2_XS 13.0 → 12.9; Maya-XS 60.4 → 59.4.
+
 ## v0.6.1 (2026-12-11)
 
 - **Fix: long prompts failed on 8 GB cards.** With a small expert cache (about 2 GB), lending cache slots to the prompt's

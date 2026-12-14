@@ -608,6 +608,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+
+    // models with an n-gram hash embedding table on the host (Qwen4 PLE): read in the rows of the last n_new tokens of
+    // window (oldest first, ending with them) on a helper thread, ahead of the decode that gathers them. A hint only.
+    LLAMA_API void llama_ple_prefetch(const struct llama_model * model, const llama_token * window, int32_t n_window, int32_t n_new);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);

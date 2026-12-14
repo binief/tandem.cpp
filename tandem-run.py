@@ -62,6 +62,9 @@ REGISTRY["qwen4-35b"] = {
     "draft_file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "draft_gib": 1.9,
     "draft_min_vram_gib": 6,   # 4 GB cards: the head's VRAM is worth more as expert cache (52.7 vs 48.2 tok/s)
+    # unsloth replaced the head in place after Qwen's 2026-12-07 MTP weight update (same name and size; ~16-18% faster
+    # decode, NOTES 2026-12-14). sha256 of the pre-update file, to tell users who downloaded it before then:
+    "draft_stale_sha256": {"397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89": "the 2026-12-05 head (before Qwen's 12-07 MTP update)"},
 }
 REGISTRY["qwen4-35b-iq4xs"] = dict(REGISTRY["qwen4-35b"], title="Qwen4-35B-A3B UD-IQ4_XS + MTP head",
                                    match=re.compile(r"qwen4-35b.*iq4_xs", re.I), model_include="UD-IQ4_XS/*",
@@ -298,6 +301,42 @@ def find_registry_file(args, entry, fname):
     return None
 
 
+def file_sha256(path):
+    """sha256 of a file, cached in CACHE_DIR by path, size and mtime (a 2 GB head takes ~2 s)."""
+    st = os.stat(path)
+    ck = os.path.join(CACHE_DIR, "sha256.json")
+    try:
+        cache = json.load(open(ck))
+    except (OSError, ValueError):
+        cache = {}
+    tag = f"{os.path.abspath(path)}|{st.st_size}|{int(st.st_mtime)}"
+    if tag not in cache:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 24), b""):
+                h.update(blk)
+        cache[tag] = h.hexdigest()
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            json.dump(cache, open(ck, "w"), indent=1)
+        except OSError:
+            pass
+    return cache[tag]
+
+
+def check_stale_draft(args, m):
+    """Warn when the head on disk is a known outdated version of the registry's file."""
+    stale = (m.entry or {}).get("draft_stale_sha256")
+    if not stale or not m.draft or not os.path.exists(m.draft):
+        return
+    what = stale.get(file_sha256(m.draft))
+    if what:
+        e = m.entry
+        say(f"WARNING: {m.draft} is {what}; the current one decodes ~16-18% faster. Re-download it:")
+        say(f"  hf download {e['draft_repo']} --include '{e['draft_include']}' --local-dir {models_dir(args)} --force-download")
+        say()
+
+
 def resolve_model(args):
     m = Model()
     spec = args.model
@@ -343,6 +382,7 @@ def resolve_model(args):
         m.size = int(m.entry["model_gib"] * GiB)
     if m.draft:
         m.draft_size = os.path.getsize(m.draft) if os.path.exists(m.draft) else int(m.entry["draft_gib"] * GiB)
+        check_stale_draft(args, m)
     return m
 
 

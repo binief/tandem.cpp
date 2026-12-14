@@ -232,13 +232,17 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb0,
           uint64_t   nb1,
           uint64_t   nb2,
-          uint64_t   nb3) {
-    const int64_t i1 = blockIdx.x;
+          uint64_t   nb3,
+           int       nchunk) {
+    // each row i1 is split over nchunk blocks (few long rows - e.g. a [8192, 3+n] conv state - would leave most SMs idle)
+    const int64_t i1 = blockIdx.x / nchunk;
+    const int64_t clen = (ne0 + nchunk - 1) / nchunk;
+    const int64_t c0 = (blockIdx.x % nchunk) * clen, c1 = c0 + clen < ne0 ? c0 + clen : ne0;
 
     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+            for (int64_t i0 = c0 + threadIdx.x; i0 < c1; i0 += blockDim.x) {
                 concat_non_cont_copy_elem<T, dim>(
                     src0, src1, dst,
                     ne00, ne01, ne02, ne03,
@@ -284,7 +288,14 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
             } else {
-                dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+                // GGML_CUDA_CONCAT_SPLIT=0: one block per row as upstream
+                static const bool split = getenv("GGML_CUDA_CONCAT_SPLIT") == nullptr || atoi(getenv("GGML_CUDA_CONCAT_SPLIT")) != 0;
+                const int64_t rows = dst->ne[1]*std::min<int64_t>(dst->ne[2], 65535)*std::min<int64_t>(dst->ne[3], 65535);
+                int nchunk = 1;
+                if (split && rows < 128) {
+                    nchunk = (int) std::max<int64_t>(1, std::min<int64_t>((dst->ne[0] + 4*CUDA_CONCAT_BLOCK_SIZE - 1)/(4*CUDA_CONCAT_BLOCK_SIZE), 128/rows));
+                }
+                dim3 grid_dim(dst->ne[1]*nchunk, std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
                 concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
@@ -292,7 +303,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
                     src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nchunk);
             }
         };
         switch (dim) {

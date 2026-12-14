@@ -3195,6 +3195,7 @@ static __global__ void k_get_rows_host_iq4_nl(const char * w, const size_t nb1, 
 }
 
 static int ggml_cuda_gated_norm_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+static int ggml_cuda_norm_mul_q8_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -3822,6 +3823,36 @@ static void * ggml_backend_cuda_host_ptr_device(const void * p) {
 #endif
 }
 
+// tandem.cpp test build (LLAMA_MOE_FETCHK=1, not for release): fetch_blobs_kernel copied verbatim from Strata v0.2.28
+// engine/src/kernels/cuda/verify_kernels.cu (MIT License, Copyright (c) Niko1221). *n blobs of per*16 bytes each, from
+// src[k] (pinned host memory, read by the SMs over PCIe) to dst2[k] (or dst + k*per). src, n and dst2 must be readable by
+// the device (pinned host memory works through UVA).
+__global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                   uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
+    const long long total = (long long) *n * per;
+    long long kd = -1;
+    uint4* d = nullptr;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        if (k != kd) {   // the blob's target, read once per blob a thread visits
+            kd = k;
+            d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
+        }
+        d[off] = ((const uint4*) src[k])[off];
+    }
+}
+
+// launch as Strata does (48*8 blocks of 256) on the backend's stream; blob_bytes must be a multiple of 16
+static void ggml_backend_cuda_moe_fetch_blobs(ggml_backend_t backend, const unsigned long long * src, const int32_t * n,
+                                              void * dst, size_t blob_bytes, const unsigned long long * dst2) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    static const int nb = getenv("LLAMA_MOE_FETCHK_BLOCKS") ? atoi(getenv("LLAMA_MOE_FETCHK_BLOCKS")) : 48 * 8;
+    fetch_blobs_kernel<<<nb, 256, 0, ctx->stream()>>>(src, n, (uint4 *) dst, (long long) (blob_bytes / 16), dst2);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // packed read back of a few small device tensors into pinned host memory: one kernel writes them all through the mapped
 // pointers (PCIe posted writes) instead of one D2H copy each (each a blit kernel on HIP, ~2 us apiece on the critical path
 // of the MoE routing read back). The host reads them after synchronizing the stream. false (nothing queued): not applicable.
@@ -4019,6 +4050,60 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // GGML_CUDA_GRAPH_KEY_SHAPE: one CUDA graph per graph shape (node count, output width), so graphs of different
     // batch sizes (speculative verify windows) don't evict each other; the key is only a map key, never dereferenced
     static const bool by_shape = getenv("GGML_CUDA_GRAPH_KEY_SHAPE") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_KEY_SHAPE")) != 0;
+    // GGML_CUDA_GRAPH_KEY_STRUCT=1: key by the graph's content (per node: op, shape, name, data address and the sources' data
+    // addresses) instead of the first node's struct address, so a graph rebuilt identically (new ggml_tensor structs, e.g. the
+    // decode graph after every prompt) finds its CUDA graph again instead of a warmup + capture per split. A false match is
+    // caught by ggml_cuda_graph_update_required (re-capture), never computed wrong. Memoized per graph uid.
+    static const bool by_struct = getenv("GGML_CUDA_GRAPH_KEY_STRUCT") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_KEY_STRUCT")) != 0;
+    if (by_struct && cgraph->n_nodes > 0) {
+        thread_local std::unordered_map<uint64_t, uintptr_t> memo;
+        if (cgraph->uid != 0) {
+            auto it = memo.find(cgraph->uid);
+            if (it != memo.end()) {
+                return (const void *) it->second;
+            }
+        }
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 1099511628211ull; };
+        mix((uint64_t) cgraph->n_nodes);
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            mix((uint64_t) n->op);
+            mix((uint64_t) n->type);
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) mix((uint64_t) n->ne[d]);
+            mix((uint64_t) (uintptr_t) n->data);
+            for (const char * c = n->name; *c; ++c) mix((uint64_t) (unsigned char) *c);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) mix(n->src[j] ? (uint64_t) (uintptr_t) n->src[j]->data : 0);
+        }
+        const uintptr_t k = (uintptr_t) (h | 1);
+        if (getenv("LC_GKEY_DUMP") && strcmp(cgraph->nodes[0]->name, getenv("LC_GKEY_DUMP")) == 0) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                fprintf(stderr, "lc-gdump uid %llu i %d %s %s data %p", (unsigned long long) cgraph->uid, i, ggml_op_desc(n), n->name, n->data);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) if (n->src[j]) fprintf(stderr, " s%d %s %p", j, n->src[j]->name, n->src[j]->data);
+                fprintf(stderr, "\n");
+            }
+        }
+        if (getenv("LC_GKEY_DBG")) {
+            uint64_t ha = 1469598103934665603ull, hd = ha, hs = ha, hn = ha;
+            auto mx = [](uint64_t & x, uint64_t v) { x ^= v + 0x9e3779b97f4a7c15ull + (x << 6) + (x >> 2); x *= 1099511628211ull; };
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                mx(ha, (uint64_t) n->op); mx(ha, (uint64_t) n->type);
+                for (int d = 0; d < GGML_MAX_DIMS; ++d) mx(ha, (uint64_t) n->ne[d]);
+                for (const char * c = n->name; *c; ++c) mx(hn, (uint64_t) (unsigned char) *c);
+                mx(hd, (uint64_t) (uintptr_t) n->data);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) mx(hs, n->src[j] ? (uint64_t) (uintptr_t) n->src[j]->data : 0);
+            }
+            fprintf(stderr, "lc-gkey uid %llu n %d n0 %s ops %016llx names %016llx data %016llx srcs %016llx\n", (unsigned long long) cgraph->uid,
+                cgraph->n_nodes, cgraph->nodes[0]->name, (unsigned long long) ha, (unsigned long long) hn, (unsigned long long) hd, (unsigned long long) hs);
+        }
+        if (cgraph->uid != 0) {
+            if (memo.size() > 65536) memo.clear();
+            memo.emplace(cgraph->uid, k);
+        }
+        return (const void *) k;
+    }
     if (!by_shape) {
         return cgraph->nodes[0];
     }
@@ -4028,8 +4113,10 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return (const void *) k;
 }
 
+static char lc_gcap_reason[256];
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
+    lc_gcap_reason[0] = 0;
 
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
@@ -4047,6 +4134,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
+        snprintf(lc_gcap_reason, sizeof(lc_gcap_reason), "size %d->%d", (int) graph->node_props.size(), cgraph->n_nodes);
         res = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
@@ -4054,6 +4142,15 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        {
+            // GGML_CUDA_GRAPH_KEY_STRUCT: a rebuilt graph has new ggml_tensor structs; compare what the captured kernels use
+            // (data, shapes, strides, op params, the sources' data/shapes/strides), not the struct pointers
+            static const bool by_struct = getenv("GGML_CUDA_GRAPH_KEY_STRUCT") != nullptr && atoi(getenv("GGML_CUDA_GRAPH_KEY_STRUCT")) != 0;
+            if (by_struct) {
+                for (int j = 0; j < GGML_MAX_SRC; ++j) prop.node.src[j] = nullptr;
+                prop.node.view_src = nullptr;
+            }
+        }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
@@ -4064,6 +4161,33 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            // LC_GRAPH_DIFF=N: print the first N mismatches (first differing node and field) of a known-size graph
+            static int lc_diff_left = getenv("LC_GRAPH_DIFF") ? atoi(getenv("LC_GRAPH_DIFF")) : 0;
+            if (!res) {
+                const ggml_cuda_graph::node_properties & o = graph->node_props[i];
+                const ggml_tensor * t = cgraph->nodes[i];
+                const char * what = "other-field";
+                int js = -1;
+                if (o.node.data != t->data) what = "data";
+                else if (memcmp(o.node.ne, t->ne, sizeof(t->ne))) what = "ne";
+                else if (memcmp(o.node.nb, t->nb, sizeof(t->nb))) what = "nb";
+                else if (memcmp(o.node.op_params, t->op_params, sizeof(t->op_params))) what = "op_params";
+                else if (o.node.view_src != t->view_src || o.node.view_offs != t->view_offs) what = "view";
+                else {
+                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                        if (o.node_src_data_ptrs[j] != prop.node_src_data_ptrs[j]) { what = "src-data"; js = j; break; }
+                        if (memcmp(o.node_src_ne[j], prop.node_src_ne[j], sizeof(prop.node_src_ne[j]))) { what = "src-ne"; js = j; break; }
+                        if (memcmp(o.node_src_nb[j], prop.node_src_nb[j], sizeof(prop.node_src_nb[j]))) { what = "src-nb"; js = j; break; }
+                        if (o.node.src[j] != t->src[j]) { what = "src-tensor"; js = j; break; }
+                    }
+                }
+                snprintf(lc_gcap_reason, sizeof(lc_gcap_reason), "node %d %s %s diff %s src %d", i, ggml_op_desc(t), t->name, what, js);
+                if (lc_diff_left > 0) { lc_diff_left--;
+                fprintf(stderr, "lc-gdiff n_nodes %d node %d %s %s [%lld,%lld,%lld,%lld] diff %s src %d %s n0 %s\n",
+                    cgraph->n_nodes, i, ggml_op_desc(t), t->name, (long long) t->ne[0], (long long) t->ne[1],
+                    (long long) t->ne[2], (long long) t->ne[3], what, js, js >= 0 && t->src[js] ? t->src[js]->name : "-",
+                    cgraph->nodes[0]->name); }
+            }
             graph->node_props[i] = prop;
             res = true;
         }
@@ -4395,9 +4519,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         i += gc_skip;
                         continue;
                     }
+                    const int gc2_skip = ggml_cuda_gdn_conv2_fuse(*cuda_ctx, cgraph, i);
+                    if (gc2_skip > 0) {
+                        i += gc2_skip;
+                        continue;
+                    }
+                    const int gg_skip = ggml_cuda_gdn_gates_fuse(*cuda_ctx, cgraph, i);
+                    if (gg_skip > 0) {
+                        i += gg_skip;
+                        continue;
+                    }
                     const int gn_skip = ggml_cuda_gated_norm_fuse(*cuda_ctx, cgraph, i);
                     if (gn_skip > 0) {
                         i += gn_skip;
+                        continue;
+                    }
+                    const int nm_skip = ggml_cuda_norm_mul_q8_fuse(*cuda_ctx, cgraph, i);
+                    if (nm_skip > 0) {
+                        i += nm_skip;
                         continue;
                     }
                 }
@@ -4649,6 +4788,186 @@ static int ggml_cuda_gated_norm_fuse(ggml_backend_cuda_context & ctx, ggml_cgrap
     return last - i;
 }
 
+// GGML_CUDA_NORM_MUL_Q8_FUSE=1 (qwen4exp decode): the chain
+//   RMS_NORM -> MUL(norm weight) -> [views] -> MUL_MAT(quantized, MMVQ, at most MMVQ_MAX_BATCH_SIZE columns)
+// as one kernel: the fused norm+mul arithmetic of upstream's rms_norm kernel (norm.cu: rms_norm_f32 with do_multiply),
+// plus the post-mul values quantized to q8_1 into the q8 cache with quantize_q8_1's arithmetic, where the matvec finds
+// them instead of launching its own quantize. The unfused path is fusion.cu's RMS_NORM+MUL plus quantize_q8_1 in
+// mmvq.cu; both write exactly the bits this kernel writes. Returns the nodes to skip (to the MUL).
+static __device__ __forceinline__ float nmq_max8(float x) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        x = fmaxf(x, ggml_cuda_shfl_xor(x, off, 8));
+    }
+    return x;
+}
+static __device__ __forceinline__ int nmq_sum8(int x) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        x += ggml_cuda_shfl_xor(x, off, 8);
+    }
+    return x;
+}
+
+// BLOCK matches rms_norm_f32's vec dispatch for ncols/4 <= 1024 (vpt 1); the norm arithmetic is copied from that
+// kernel expression by expression, so the same compile flags give the same floating-point operations.
+template <int BLOCK>
+static __global__ void norm_mul_q8_f32(const float * __restrict__ x, float * __restrict__ dst, block_q8_1 * __restrict__ q8,
+        const int ncols, const int nrows, const int nchannels, const int nsamples,
+        const int64_t sx1, const int64_t sx2, const int64_t sx3, const float eps,
+        const float * __restrict__ mul, const int64_t sm1, const int64_t sm2, const int64_t sm3,
+        const uint3 mnc, const uint3 mnr, const uint3 mch, const uint3 msa) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n4  = ncols / 4;
+
+    extern __shared__ float s_sum[];
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc   = x   + sample*sx3 + channel*sx2 + row*sx1;
+            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+            const float * mulc = mul + fastmodulo(sample, msa)*sm3 + fastmodulo(channel, mch)*sm2 + fastmodulo(row, mnr)*sm1;
+
+            float4 xs  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float  tmp = 0.0f;
+            const int i = tid;
+            if (i < n4) {
+                xs  = ((const float4 *) xc)[i];
+                tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+            }
+            tmp = block_reduce<block_reduce_method::SUM, BLOCK>(tmp, s_sum);
+            const float scale = rsqrtf(tmp / ncols + eps);
+
+            if (i < n4) {
+                const float4 m = ((const float4 *) mulc)[i];
+                float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+                r.x *= m.x;
+                r.y *= m.y;
+                r.z *= m.z;
+                r.w *= m.w;
+                ((float4 *) dstc)[i] = r;
+
+                // q8_1 of the values just written, as quantize_q8_1 computes it: ncols % 128 == 0 makes the 8 threads
+                // (32 values) of a block whole lanes of one warp, and keeps the index arithmetic inside the row
+                block_q8_1 * y = q8 + (((int64_t) sample*nchannels + channel)*nrows + row)*(ncols/QK8_1) + i/8;
+                const int iqs = 4*(i % 8);
+                float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+                amax = nmq_max8(amax);
+                const float  d  = amax / 127.0f;
+                const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d);
+                const int8_t q1 = amax == 0.0f ? 0 : roundf(r.y / d);
+                const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d);
+                const int8_t q3 = amax == 0.0f ? 0 : roundf(r.w / d);
+                y->qs[iqs + 0] = q0;
+                y->qs[iqs + 1] = q1;
+                y->qs[iqs + 2] = q2;
+                y->qs[iqs + 3] = q3;
+                const int sum = nmq_sum8((int) q0 + (int) q1 + (int) q2 + (int) q3);
+                if (iqs == 0) {
+                    y->ds = make_half2(d, d * sum);
+                }
+            }
+            __syncthreads(); // s_sum is reused by the next channel/sample; the values above are complete
+        }
+    }
+}
+
+static int ggml_cuda_norm_mul_q8_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = getenv("GGML_CUDA_NORM_MUL_Q8_FUSE") != nullptr && atoi(getenv("GGML_CUDA_NORM_MUL_Q8_FUSE")) != 0;
+    static const bool q8_cache = getenv("GGML_CUDA_Q8_CACHE") != nullptr && atoi(getenv("GGML_CUDA_Q8_CACHE")) != 0;
+    if (!enabled || !q8_cache) return 0;
+    const ggml_tensor * rn = cgraph->nodes[i];
+    if (rn->op != GGML_OP_RMS_NORM || rn->src[0] == nullptr) return 0;
+    const ggml_tensor * x = rn->src[0];
+    const int ncols = (int) x->ne[0];
+    const int n4    = ncols / 4;
+    // the vec path with vpt 1, whole warps per row and a block size up to 1024 (the same launch as rms_norm_f32)
+    if (x->type != GGML_TYPE_F32 || rn->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) return 0;
+    if (ncols <= 0 || ncols % 128 != 0 || n4 > 1024 || !ggml_cuda_is_aligned(x, 16)) return 0;
+    float eps = 0.0f;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    if (eps < 0.0f) return 0;
+
+    int j = i + 1;
+    auto next = [&]() -> ggml_tensor * { while (j < cgraph->n_nodes && gnf_view(cgraph->nodes[j])) ++j; return j < cgraph->n_nodes ? cgraph->nodes[j++] : nullptr; };
+    ggml_tensor * m = next();
+    if (!m || m->op != GGML_OP_MUL || m->type != GGML_TYPE_F32 || m->nb[0] != sizeof(float) || !ggml_is_contiguous(m)) return 0;
+    if (m->src[0] != rn && m->src[1] != rn) return 0;
+    const ggml_tensor * w = m->src[0] == rn ? m->src[1] : m->src[0];
+    if (w == nullptr || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) || w->ne[0] != ncols ||
+            !ggml_is_contiguous(w) || !ggml_cuda_is_aligned(w, 16)) return 0;
+    if (!ggml_are_same_shape(m, rn) || !ggml_are_same_shape(rn, x) || !ggml_cuda_is_aligned(m, 16)) return 0;
+    const int last = j - 1;
+    if (gnf_read_after(cgraph, last, rn)) return 0;   // the norm's own output is not written here
+
+    ggml_tensor * om = next();
+    if (!om || om->op != GGML_OP_MUL_MAT || om->src[0] == nullptr || om->src[1] == nullptr || om->type != GGML_TYPE_F32) return 0;
+    const ggml_tensor * s0 = om->src[0];
+    const ggml_tensor * s1 = om->src[1];
+    if (!ggml_is_quantized(s0->type) || s1->type != GGML_TYPE_F32) return 0;
+    // the matvec reads the mul's bytes (a reshape/view of the whole tensor: same data, extent and flat order)
+    if (s1->data != m->data || ggml_nbytes(s1) != ggml_nbytes(m) || !ggml_is_contiguous(s1) || s1->nb[0] != sizeof(float)) return 0;
+    if (s1->ne[2] != 1 || s1->ne[3] != 1 || s1->ne[1] > MMVQ_MAX_BATCH_SIZE) return 0;
+    if (s1->ne[0] % MATRIX_ROW_PADDING != 0) return 0;   // no q8_1 row padding, see ne10_padded in mmvq.cu
+    if ((size_t) (s1->ne[1]*(s1->ne[0]/QK8_1))*sizeof(block_q8_1) > GGML_CUDA_Q8_CACHE_SIZE) return 0;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // only claim the chain when the matmul really takes MMVQ and really reads the q8 cache
+    if (ggml_cuda_should_use_mmq_few(s0, s1, nullptr, om, cc)) return 0;
+    if (!ggml_cuda_should_use_mmvq(s0->type, cc, s1->ne[1])) return 0;
+
+    // the output may coincide with an input exactly (same layout) but must not partly overlap one
+    auto ov = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * pa = (const char *) a->data, * pb = (const char *) b->data;
+        return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+    };
+    auto same = [&](const ggml_tensor * a) { return a->data == m->data && a->nb[1] == m->nb[1]; };
+    if ((ov(m, x) && !same(x)) || (ov(m, w) && !same(w))) return 0;
+
+    if (ctx.q8_cache_mem == nullptr) {
+        CUDA_CHECK(cudaMalloc(&ctx.q8_cache_mem, GGML_CUDA_Q8_CACHE_N*GGML_CUDA_Q8_CACHE_SIZE));
+    }
+    const int slot = ctx.q8_cache_next;
+    ctx.q8_cache_next = (ctx.q8_cache_next + 1) % GGML_CUDA_Q8_CACHE_N;
+    ggml_cuda_q8_cache_entry & e = ctx.q8_cache[slot];
+    e.base = gnf_base(s1); e.data = s1->data; e.epoch = ctx.q8_cache_epoch;
+    memcpy(e.ne, s1->ne, sizeof(e.ne)); memcpy(e.nb, s1->nb, sizeof(e.nb));
+    block_q8_1 * q8 = (block_q8_1 *) (ctx.q8_cache_mem + slot*GGML_CUDA_Q8_CACHE_SIZE);
+
+    const dim3 blocks_num((unsigned) x->ne[1], (unsigned) MIN(x->ne[2], (int64_t) UINT16_MAX), (unsigned) MIN(x->ne[3], (int64_t) UINT16_MAX));
+    const float * xp = (const float *) x->data;
+    float       * dp = (float *) m->data;
+    const float * mp = (const float *) w->data;
+    const int64_t sm1 = w->nb[1]/sizeof(float), sm2 = w->nb[2]/sizeof(float), sm3 = w->nb[3]/sizeof(float);
+    const uint3 mnc = init_fastdiv_values((uint64_t) w->ne[0]);
+    const uint3 mnr = init_fastdiv_values((uint64_t) w->ne[1]);
+    const uint3 mch = init_fastdiv_values((uint64_t) w->ne[2]);
+    const uint3 msa = init_fastdiv_values((uint64_t) w->ne[3]);
+    const int64_t sx1 = x->nb[1]/sizeof(float), sx2 = x->nb[2]/sizeof(float), sx3 = x->nb[3]/sizeof(float);
+    const int nrows = (int) x->ne[1], nchannels = (int) x->ne[2], nsamples = (int) x->ne[3];
+
+#define NMQ_LAUNCH(BLOCK) \
+    do { \
+        norm_mul_q8_f32<BLOCK><<<blocks_num, dim3(BLOCK, 1, 1), BLOCK > WARP_SIZE ? 32*sizeof(float) : 0, ctx.stream()>>>( \
+            xp, dp, q8, ncols, nrows, nchannels, nsamples, sx1, sx2, sx3, eps, mp, sm1, sm2, sm3, mnc, mnr, mch, msa); \
+    } while (0)
+    if      (n4 <= 32)  { NMQ_LAUNCH(32);   }
+    else if (n4 <= 128) { NMQ_LAUNCH(128);  }
+    else if (n4 <= 256) { NMQ_LAUNCH(256);  }
+    else if (n4 <= 512) { NMQ_LAUNCH(512);  }
+    else                { NMQ_LAUNCH(1024); }
+#undef NMQ_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "ggml_cuda_norm_mul_q8_fuse: fused %d nodes (norm %d x %d, %d matvec columns, q8_1 into the cache)\n",
+                last - i + 1, ncols, nrows, (int) s1->ne[1]);
+    }
+    return last - i;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_vq2_sync(cuda_ctx->device);
@@ -4695,6 +5014,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 LC_PROF(cgraph->n_nodes > 2000 ? "cuda.props_check.tgt" : "cuda.props_check.dft");
                 properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
             }
+            if (properties_changed && getenv("LC_GRAPH_CAP")) {
+                fprintf(stderr, "lc-gchg t %lld key %p n_nodes %d n0 %s [%lld,%lld,%lld] warm %d reason %s\n", (long long) ggml_time_us(), graph_key,
+                    cgraph->n_nodes, cgraph->nodes[0]->name, (long long) cgraph->nodes[0]->ne[0], (long long) cgraph->nodes[0]->ne[1],
+                    (long long) cgraph->nodes[0]->ne[2], (int) graph->warmup_complete, lc_gcap_reason);
+            }
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -4724,6 +5048,29 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+    // LC_GRAPH_EAGER=1 (diagnostic): count the eager runs by reason and first node, print the table every 1000
+    if (!use_cuda_graph) {
+        static const bool eg = getenv("LC_GRAPH_EAGER") != nullptr;
+        if (eg) {
+            static std::map<std::string, int> cnt; static int tot = 0;
+            const char * why = !graph->is_enabled() ? "disabled" : (cgraph->uid != 0 && cgraph->uid == graph->uid) || ggml_cuda_graph_check_compability(cgraph) ?
+                (graph->warmup_complete ? "props-changed" : "warmup") : "incompatible";
+            std::string n0 = cgraph->nodes[0]->name; n0 = n0.substr(0, n0.find_first_of("0123456789"));
+            cnt[std::string(why) + " | " + n0 + " | n" + std::to_string(cgraph->n_nodes > 2000 ? 9999 : cgraph->n_nodes / 50 * 50)]++;
+            if (++tot % 1000 == 0) {
+                fprintf(stderr, "lc-eager after %d:\n", tot);
+                for (auto & kv : cnt) fprintf(stderr, "lc-eager %6d %s\n", kv.second, kv.first.c_str());
+            }
+        }
+    }
+#endif
+    if (use_cuda_graph && cuda_graph_update_required && getenv("LC_GRAPH_CAP")) {
+        const ggml_tensor * n0 = cgraph->nodes[0];
+        fprintf(stderr, "lc-gcap t %lld key %p n_nodes %d n0 %s %s [%lld,%lld,%lld] last %s inst %zu reason %s\n",
+            (long long) ggml_time_us(), graph_key, cgraph->n_nodes, ggml_op_desc(n0), n0->name, (long long) n0->ne[0], (long long) n0->ne[1],
+            (long long) n0->ne[2], cgraph->nodes[cgraph->n_nodes-1]->name, graph->instances.size(), lc_gcap_reason[0] ? lc_gcap_reason : "none(warmup-done)");
+    }
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -6272,6 +6619,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_gather_copy") == 0) {
         return (void *)ggml_backend_cuda_gather_copy;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_fetch_blobs") == 0) {
+        return (void *)ggml_backend_cuda_moe_fetch_blobs;
     }
     if (strcmp(name, "ggml_backend_cuda_host_ptr_device") == 0) {
         return (void *)ggml_backend_cuda_host_ptr_device;

@@ -15,6 +15,7 @@
 #include "speculative.h"
 #include "unicode.h"
 
+#include <strings.h>
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -425,6 +426,9 @@ static const char * const lc_release_defaults[][2] = {
     { "GGML_CUDA_HC_MIX_FUSE",     "1"    }, // hc mix block in 2 kernels (different rounding)
     { "LLAMA_PLE_GPU",             "1"    }, // per-layer embeddings read by the GPU from pinned host memory
     { "LLAMA_MTP_DEFER",           "1"    }, // MTP: catch-up decode deferred to the next draft
+    { "LLAMA_MTP_DRAFT_TYPE",      "q4_K" }, // MTP draft-vocab head rows requantized (draft only; the target verifies)
+    { "LLAMA_MTP_EXPERT_TYPE",     "q4_K" }, // MTP layer experts in VRAM requantized at load (draft only; VRAM to the cache)
+    { "LLAMA_PLE_LATE",            "1"    }, // per-layer embeddings gathered where the first PLE layer needs them (Qwen4)
 };
 
 static void lc_apply_release_defaults() {
@@ -1323,6 +1327,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
+    // MTP drafting from a separate model (-md): the target's own MTP layer (and its draft-vocab head copy, and its MoE cache
+    // pool) would sit unused, so it is not loaded; LLAMA_MTP_TARGET_LOAD=1 loads it as before (--mtp-collect keeps it too)
+    if (mparams.load_mtp && !params.load_mtp && params.speculative.has_dft() &&
+            !(getenv("LLAMA_MTP_TARGET_LOAD") && atoi(getenv("LLAMA_MTP_TARGET_LOAD")) != 0)) {
+        mparams.load_mtp = false;
+        LOG_INF("%s: MTP drafting from a separate model: the target's MTP layers are not loaded (LLAMA_MTP_TARGET_LOAD=1 loads them)\n", __func__);
+    }
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
@@ -1866,6 +1877,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
             ggml_context * meta = nullptr;
             gp.ctx = &meta;
             gguf_context_ptr g(gguf_init_from_file(dft.mparams.path.c_str(), gp));
+            ggml_type mtp_dt = GGML_TYPE_COUNT;
+            if (const char * te = getenv("LLAMA_MTP_EXPERT_TYPE"); te && *te && strcmp(te, "0") != 0 &&
+                    std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+                for (int ti = 0; ti < GGML_TYPE_COUNT; ++ti) {
+                    const char * name = ggml_type_name((ggml_type) ti);
+                    if (name && strcasecmp(name, te) == 0) { mtp_dt = (ggml_type) ti; break; }
+                }
+            }
             for (ggml_tensor * t = meta ? ggml_get_first_tensor(meta) : nullptr; t != nullptr; t = ggml_get_next_tensor(meta, t)) {
                 const llama_model_tensor_buft_override * hit = nullptr;
                 for (const auto & o : dft.tensor_buft_overrides) {
@@ -1877,6 +1896,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
                 const bool host = hit ? hit->buft != nullptr && ggml_backend_buft_is_host(hit->buft) : strcmp(ggml_get_name(t), "token_embd.weight") == 0;
                 if (host && ggml_nbytes(t) < sz) {
                     sz -= ggml_nbytes(t);
+                }
+                // an MTP draft's device-resident experts shrink at load with LLAMA_MTP_EXPERT_TYPE (llama-model-loader create_tensor)
+                if (!host && mtp_dt != GGML_TYPE_COUNT && t->type != mtp_dt && t->ne[0] % ggml_blck_size(mtp_dt) == 0 &&
+                        std::regex_search(ggml_get_name(t), std::regex("^blk\\.[0-9]+\\.ffn_(gate|up|down)_exps\\.weight$"))) {
+                    const size_t q = ggml_row_size(mtp_dt, t->ne[0]) * (size_t) ggml_nrows(t);
+                    if (q < ggml_nbytes(t) && ggml_nbytes(t) - q < sz) {
+                        sz -= ggml_nbytes(t) - q;
+                    }
                 }
             }
             if (meta) {

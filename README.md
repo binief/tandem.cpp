@@ -7,7 +7,7 @@ Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, gpt-oss-120b, GLM-4.5-Ai
 of weights.
 
 It is an independent project, not affiliated with ggml-org. Based on llama.cpp `0a069810e` (2026-12-05); llama.cpp's own README is
-[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.6.1** (2026-12-11). Changes: [CHANGELOG.md](CHANGELOG.md).
+[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.7.0** (2026-12-14). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Speed and quality at a glance
 
@@ -17,7 +17,7 @@ file and its own recommended settings; "Measured" gives the tandem.cpp release a
 
 | Model, file | PC | tandem.cpp | Other engine, same day | Measured |
 |---|---|---|---|---|
-| Qwen4-35B-A3B UD-Q4_K_XL + MTP (36 GB) | RTX 5070 Ti 16 GB, 64 GB | 218.7 | Strata v0.2.28: **238.3** | v0.6.0, 2026-12-09 |
+| Qwen4-35B-A3B UD-Q4_K_XL + MTP (36 GB) | RTX 5070 Ti 16 GB, 64 GB | **274.0** | Strata v0.2.30: 252.7 | v0.7.0, 2026-12-14 |
 | Qwen4-35B-A3B UD-Q4_K_XL | RTX 3050 Laptop 4 GB, 32 GB, Windows | **12.4** | Strata v0.2.28: does not run | v0.6.0, 2026-12-09 |
 | Qwen3.8-Flash-Next IQ3_S + MTP (78 GiB) | RTX 5090 32 GB, 128 GB RAM | 192.5 | Strata v0.2.22: **202.1** | v0.5.1, 2026-11-27 |
 | Qwen3.8-Flash-Next IQ3_S + MTP | RTX 5070 Ti 16 GB, 64 GB | 76.5 | Strata v0.2.22: **86.3** | v0.5.1, 2026-11-27 |
@@ -28,14 +28,13 @@ file and its own recommended settings; "Measured" gives the tandem.cpp release a
 | DeepSeek-V4.1-Flash Maya-S | RTX 5070 Ti 16 GB, **64 GB** | **9.2** | Maya v1.1.81: 4.7, with DSpark 4.6 | v0.5.1, 2026-11-27 |
 | DeepSeek-V4.1-Flash IQ2_XS (139 GiB of experts) | RTX 5070 Ti 16 GB, 64 GB | 13.3 | | v0.5.1, 2026-11-27 |
 
-v0.6.0 decodes within ±2% of v0.5.3 on every row we re-checked (Qwen3.8 IQ3_S at 64 and 32 GB, DeepSeek-V4.1 IQ2_XS at 64 GB,
-Qwen3.8 IQ3_S and Maya-XS on the 5090, Qwen3.8 IQ3_S on an RX 7900 XTX), so the older rows stand.
+v0.7.0 decodes within −2% to +4% of v0.6.x on every older row we re-checked (Qwen3.8 IQ3_S at 64 GB, DeepSeek-V4.1 IQ2_XS at
+64 GB, Qwen3.8 IQ3_S and Maya-XS on the 5090, Qwen3.8 IQ3_S on an RX 7900 XTX), so the older rows stand.
 
-When the model fits in RAM, Strata is faster: 5–13% on Qwen3.8, 9% on Qwen4-35B, whose 16k-token prompts it also starts sooner
-(2.8 vs 3.4 s; tandem.cpp then decodes faster, 159–170 vs 147–155 tok/s). Once the model doesn't fit, tandem.cpp is faster,
-on long prompts too: 15.7k tokens take 16–21 s on the 32 GB row (Strata v0.2.28 45–46 s). On the Maya-S 128 GB row Maya is
-faster on long prompts (21 s vs 14 s). Qwen4-35B against llama.cpp `0a069810e` on the 16 GB card (as many experts on the GPU as
-fit, same MTP head): 2.9× decode (76.4 tok/s), 16k first token 3.4 vs 24.7 s.
+When the model fits in RAM, Strata is faster on Qwen3.8 (5–13%). On Qwen4-35B tandem.cpp is now 8% faster, but Strata starts
+16k-token prompts sooner (2.8 vs 3.3 s). Once the model doesn't fit, tandem.cpp is faster, on long prompts too: 15.7k tokens
+take 16–21 s on the Qwen3.8 32 GB row (Strata v0.2.28: 45–46 s). On the Maya-S 128 GB row, Maya is faster on long prompts
+(21 s vs 14 s).
 CPUs: i5-14600KF (5090 rows), i5-12400F (5070 Ti rows), i7-1360P (laptop). Full tables, prompt times and older comparisons with llama.cpp:
 [docs/results.md](docs/results.md).
 
@@ -44,34 +43,34 @@ CPUs: i5-14600KF (5090 rows), i5-12400F (5070 Ti rows), i7-1360P (laptop). Full 
 One PC (i5-12400F, DDR4, PCIe 4.0 NVMe, RTX 5070 Ti), booted with 64, 32 or 16 GB of RAM. "8 GB" is the same card with
 memory held so that 7.8 GB is free, as on an idle 8 GB card. A real 8 GB card (RTX 5050 / 5060 / 5070 laptop) has a smaller
 GPU and slower memory, so expect lower numbers there, on every engine. unsloth UD-Q4_K_XL (36 GB) with MTP, one user, greedy,
-cold start; same file on every engine, each with its own recommended settings; measured 2026-12-09 to 12-11.
+cold start; same file on every engine, each with its own recommended settings; measured 2026-12-14.
 
-| Card + RAM | tandem.cpp v0.6.1 | Strata v0.2.28 | llama.cpp `0a069810e` | First token, 16k prompt |
-|---|---|---|---|---|
-| 16 GB + 64 GB | 219 | **237** | 76 | 3.4 / **2.8** / 25 s |
-| 16 GB + 32 GB | 213 | **238** | 76 | 3.5 / **2.9** / 24 s |
-| 16 GB + 16 GB | **190** | 100 | 96 | 8.4 / 4.3–8.7 / 18 s |
-| 8 GB + 32 GB | 91 | **114** | 50 | **5.8** / 6.1 / 43 s |
-| 8 GB + 16 GB | **67** | 18 | 36 | **8.0** / 63–74 / 334 s |
+| Card + RAM | tandem.cpp v0.7.0 | Strata v0.2.30 | First token, 16k prompt |
+|---|---|---|---|
+| 16 GB + 64 GB | **274** | 253 | 3.3 / **2.8** s |
+| 16 GB + 32 GB | **274** | 251 | 3.4 / **2.9** s |
+| 16 GB + 16 GB | **266** | 111 | 11.6 / **4–7** s |
+| 8 GB + 32 GB | **123** | 120 | (not measured) |
+| 8 GB + 16 GB | **85** | 20 | **8.6** / 24 s (6k) |
 
-Decode tok/s; first token in the same order (tandem.cpp / Strata / llama.cpp). 38–40 of 40 answers correct on every cell.
-While the model's working set fits in RAM, Strata is faster (8–25%); once it doesn't, tandem.cpp is: 1.9× at 16 + 16 GB,
-3.7× at 8 + 16 GB. llama.cpp keeps as many experts on the GPU as fit (`--n-cpu-moe`), with the same MTP head.
+Decode tok/s. Strata uses its default settings (8-bit KV). tandem.cpp is faster on every row: by 2–9% when the model fits
+in RAM, and by 2.4–4.3× when it doesn't. On the 16 GB card, Strata's first token is faster on long prompts
+(first token: tandem.cpp / Strata).
+
+If you downloaded the Qwen4 MTP head before Dec 7, download it again. The launcher warns you if you have the old one.
 
 For a big card serving many concurrent streams, use [Tandem-vLLM](https://github.com/ewhacc/tandem) instead.
 
-## What's new in v0.6.0 (2026-12-11)
+## What's new in v0.7.0 (2026-12-14)
 
-- **tandem.cpp is now a full fork of llama.cpp**, rebased onto `0a069810e` (2026-12-05, about 1,000 upstream commits newer than
-  v0.5.3's base): clone and build, no patch step. What llama.cpp added since then comes with it, Qwen4 included. The patch
-  releases v0.3.0–v0.5.3 stay in this repository's history.
-- **Qwen4-35B-A3B**: `python3 tandem-run.py --model qwen4-35b` (unsloth UD-Q4_K_XL with its MTP head). 16 GB card: 219 tok/s,
-  2.9× llama.cpp; with 16 GB of RAM, where the 36 GB file no longer fits, 190 tok/s (Strata 100; llama.cpp 96 on 2026-12-06).
-- **Windows builds** (MSVC + CUDA, the same cmake commands), measured on one laptop (RTX 3050 4 GB). `tandem-run.py` is still
-  Linux only.
-- Speed on the other models is unchanged (within ±2% of v0.5.3, see above).
+- **Qwen4-35B is faster than Strata v0.2.30 on every card and RAM size we tested:** 274 tok/s on a 16 GB card with 64 GB
+  (Strata 253), 266 with 16 GB of RAM (Strata 111), 85 on an 8 GB card with 16 GB (Strata 20). It uses Qwen's Dec 7 MTP head;
+  download it again if yours is older (the launcher warns you).
+- **Faster decode when part of the model runs on the CPU:** the GPU keeps the most-used experts. 8 GB card + 32 GB: +20%.
+- **Long prompts start sooner when RAM is tight:** 16k tokens on a 16 GB card + 16 GB RAM, 22.6 → 11.6 s.
+- Older models stay within −2% to +4% of v0.6.1.
 
-Earlier releases: [CHANGELOG.md](CHANGELOG.md).
+Full list and earlier releases: [CHANGELOG.md](CHANGELOG.md).
 
 ## Build
 

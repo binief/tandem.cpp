@@ -8,6 +8,10 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define LC_PROF_HAS_NVTX 1
+#endif
 
 struct llama_prof_reg {
     struct entry { double sum = 0.0; long n = 0; std::vector<float> v; };
@@ -29,6 +33,8 @@ struct llama_prof_reg {
 
 inline llama_prof_reg & llama_prof() { static llama_prof_reg r; return r; }
 inline bool llama_prof_on() { static const bool on = getenv("LLAMA_HOST_PROF") != nullptr; return on; }
+// LLAMA_HOST_PROF_NVTX=1 (lc- fk1 build only): also an NVTX range per scope, for nsys -t cuda,nvtx
+inline bool llama_prof_nvtx() { static const bool on = getenv("LLAMA_HOST_PROF_NVTX") != nullptr; return on; }
 
 // LLAMA_HOST_PROF_TL=<ms>: also print every region that took at least <ms> as it ends, with a timestamp (timeline)
 inline void llama_prof_add(const char * name, double us) {
@@ -69,9 +75,15 @@ struct llama_prof_scope {
     std::chrono::steady_clock::time_point t0;
     explicit llama_prof_scope(const char * n) : name(n), on(llama_prof_on()) {
         if (on) { t0 = std::chrono::steady_clock::now(); }
+#ifdef LC_PROF_HAS_NVTX
+        if (on && llama_prof_nvtx()) { nvtxRangePushA(n); }
+#endif
     }
     ~llama_prof_scope() {
         if (!on) { return; }
+#ifdef LC_PROF_HAS_NVTX
+        if (llama_prof_nvtx()) { nvtxRangePop(); }
+#endif
         llama_prof_add(name, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     }
 };

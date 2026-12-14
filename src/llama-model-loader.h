@@ -136,6 +136,8 @@ struct llama_model_loader {
     LLM_KV      llm_kv    = LLM_KV(LLM_ARCH_UNKNOWN);
 
     size_t size_done = 0;
+    // LLAMA_MTP_EXPERT_TYPE: device-resident MTP-layer experts requantized while loading (name -> type in the file)
+    std::unordered_map<std::string, ggml_type> requant;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 

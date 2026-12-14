@@ -61,7 +61,7 @@ static __global__ void __launch_bounds__(HCF_A_THREADS) hc_mix_a(
         float * __restrict__ lo_out,           // [R, NT] silu(down)
         float * __restrict__ inj_out,          // [n_inj, NT] inject (no activation)
         const int n_embd, const int R, const int n_rows, const float eps,
-        const int64_t sx_t, const int64_t slo_t, const int64_t sinj_t) {
+        const int64_t sx_t, const int64_t slo_t, const int64_t sinj_t, const float dscale) {
     constexpr int TPS = HCF_A_THREADS/HCF_HC;   // threads per stream
     constexpr int WPS = TPS/32;                 // warps per stream
     constexpr int NV  = (RPB + 1)*NT;           // values per thread to reduce: dots and the sum of squares
@@ -188,6 +188,7 @@ static __global__ void __launch_bounds__(HCF_A_THREADS) hc_mix_a(
             for (int q = 0; q < HCF_HC; ++q) {
                 v += rsqrtf(tot(q, RPB*NT + t) / (float) n_embd + eps) * tot(q, j*NT + t);
             }
+            v *= dscale;   // 1 unless the merged form's SCALE node is folded (x*1 is exact)
             if (r >= R) {
                 inj_out[(r - R) + t*sinj_t] = v;
             } else {
@@ -353,15 +354,24 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     ggml_tensor * nd[6];
     int idx[6];
     const ggml_op want[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
+    // the merged form (one down_inject matrix: R down rows then the inject rows; build_hc_mix): MUL_MAT -> SCALE (1/hc)
+    // -> VIEW(the down rows) -> SILU; the inject rows stay in the SCALE output, which the next hc post reads by a view
+    ggml_tensor * sc = nullptr;
     int j = i;
     for (int k = 0; k < 6; ++k) {
         while (k > 0 && j < n && hcf_is_view(cgraph->nodes[j])) { ++j; }
+        if (k == 3 && j < n && cgraph->nodes[j]->op == GGML_OP_SCALE && sc == nullptr) {
+            sc = cgraph->nodes[j]; ++j;
+            while (j < n && hcf_is_view(cgraph->nodes[j])) { ++j; }
+        }
         if (j >= n || cgraph->nodes[j]->op != want[k]) {
             return 0;
         }
         nd[k] = cgraph->nodes[j]; idx[k] = j; ++j;
     }
     ggml_tensor * rn = nd[0], * mul = nd[1], * dn = nd[2], * act = nd[3], * up = nd[4], * pre = nd[5];
+    static const bool merged_off = getenv("GGML_CUDA_HC_MIX_MERGED") && atoi(getenv("GGML_CUDA_HC_MIX_MERGED")) == 0; // A/B switch
+    if (sc && merged_off) return 0;
     const ggml_tensor * x = rn->src[0];
     const int64_t n_embd = x->ne[0], nt = x->ne[2];
 
@@ -370,13 +380,23 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     if (mul->src[0] != rn || mul->src[1]->type != GGML_TYPE_F32 || ggml_nelements(mul->src[1]) != n_embd*HCF_HC || !ggml_is_contiguous(mul->src[1])) return 0;
     if (!ggml_is_contiguous(mul)) return 0;
     const ggml_tensor * wd = dn->src[0], * wu = up->src[0];
-    const int64_t D = n_embd*HCF_HC, R = wd->ne[1];
+    const int64_t D = n_embd*HCF_HC, R = sc ? act->ne[0] : wd->ne[1];   // down rows
+    float dscale = 1.0f;
+    int64_t n_inj_m = 0;   // merged form: inject rows after the R down rows of wd
+    if (sc) {
+        const ggml_tensor * av = act->src[0];
+        if (sc->src[0] != dn || !ggml_is_contiguous(sc) || sc->type != GGML_TYPE_F32 || ggml_get_op_params_f32(sc, 1) != 0.0f) return 0;
+        if (hcf_base(av) != sc || av->view_offs != 0 || av->ne[0] != R || av->nb[1] != sc->nb[1] || av->ne[1] != sc->ne[1]) return 0;
+        n_inj_m = wd->ne[1] - R;
+        if (n_inj_m < 0 || n_inj_m > 64 || dn->ne[0] != wd->ne[1]) return 0;
+        dscale = ggml_get_op_params_f32(sc, 0);
+    }
     const bool q8 = wd->type == GGML_TYPE_Q8_0;
     static const bool q8_off = getenv("GGML_CUDA_HC_MIX_Q8") && atoi(getenv("GGML_CUDA_HC_MIX_Q8")) == 0; // A/B switch
     if (q8 && (q8_off || R % QK8_0 != 0 || D % QK8_0 != 0)) return 0;
     if ((wd->type != GGML_TYPE_BF16 && !q8) || wd->ne[0] != D || !ggml_is_contiguous(wd) || R % 8 != 0 || n_embd % 8 != 0) return 0;
     if (hcf_base(dn->src[1]) != hcf_base(mul) || dn->src[1]->data != mul->data || dn->ne[1] != nt || !ggml_is_contiguous(dn)) return 0;
-    if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || act->src[0] != dn || !ggml_is_contiguous(act)) return 0;
+    if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || (sc == nullptr && act->src[0] != dn) || !ggml_is_contiguous(act)) return 0;
     if (wu->type != wd->type || wu->ne[0] != R || wu->ne[1] != D || !ggml_is_contiguous(wu)) return 0;
     if (up->src[1] != act || !ggml_is_contiguous(up)) return 0;
     if (ggml_get_op_params_i32(pre, 1) == 0) return 0; // gated only
@@ -385,12 +405,31 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     if (hcf_read_after(cgraph, idx[5], rn) || hcf_read_after(cgraph, idx[5], dn) || hcf_read_after(cgraph, idx[5], up)) return 0;
     // A reads x and writes lo; B reads x and lo while it writes mul and pre (each B warp reads only the x it normalizes)
     if (hcf_overlap(pre, mul) || hcf_overlap(pre, x) || hcf_overlap(mul, x) || hcf_overlap(act, x) || hcf_overlap(act, mul)) return 0;
+    if (sc) {
+        // A writes the inject rows into sc while blocks read x; B writes mul and pre: no overlap. Past the run only the
+        // inject rows of sc may be read (the down rows are never written)
+        if (hcf_overlap(sc, x) || hcf_overlap(sc, mul) || hcf_overlap(sc, act) || hcf_overlap(sc, pre)) return 0;
+        // (ggml views keep the root in view_src and the absolute offset in view_offs)
+        const size_t lim = (size_t) R*sizeof(float);
+        for (int k = idx[5] + 1; k < n; ++k) {
+            const ggml_tensor * nk = cgraph->nodes[k];
+            for (int q = 0; q < GGML_MAX_SRC; ++q) {
+                const ggml_tensor * sq = nk->src[q];
+                if (sq == nullptr) continue;
+                if (sq == sc) {
+                    if (!hcf_is_view(nk) || nk->view_offs < lim) return 0;   // only views into the inject rows
+                    continue;
+                }
+                if (sq->view_src == sc && sq->view_offs < lim) return 0;
+            }
+        }
+    }
 
     // optional: the inject projection of the same normed input, next in the node order (see build_hc_mix)
     int last = idx[5];
     const ggml_tensor * inj = nullptr;
     static const bool inj_off = getenv("GGML_CUDA_HC_MIX_NOINJ") != nullptr; // A/B switch
-    if (!inj_off) {
+    if (!inj_off && sc == nullptr) {
         int j2 = idx[5] + 1;
         while (j2 < n && hcf_is_view(cgraph->nodes[j2])) { ++j2; }
         if (j2 < n) {
@@ -446,19 +485,19 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
         return 0;
     }
 
-    const int64_t n_inj = inj ? inj->ne[0] : 0;
+    const int64_t n_inj = inj ? inj->ne[0] : n_inj_m;
     ggml_cuda_pool_alloc<float> rs_tmp(ctx.pool(), nt*HCF_HC);
     ggml_cuda_pool_alloc<float> lo_tmp(ctx.pool());
     ggml_cuda_pool_alloc<float> inj_tmp(ctx.pool());
     float * lo_d  = lo_scratch  ? lo_tmp.alloc(R*nt) : (float *) act->data;
-    float * inj_d = inj ? (inj_scratch ? inj_tmp.alloc(n_inj*nt) : (float *) inj->data) : nullptr;
+    float * inj_d = inj ? (inj_scratch ? inj_tmp.alloc(n_inj*nt) : (float *) inj->data) : (sc && n_inj_m > 0 ? (float *) sc->data + R : nullptr);
 
     const float eps   = ggml_get_op_params_f32(rn, 0);
     const float scale = ggml_get_op_params_f32(pre, 0);
     cudaStream_t st = ctx.stream();
     const int64_t sx_t = x->nb[2]/sizeof(float), sxn_t = D; // mul is contiguous [n_embd, hc, nt]
     const int64_t slo_t = R, smx_t = pre->nb[1]/sizeof(float);
-    const int64_t sinj_t = inj ? (inj_scratch ? n_inj : (int64_t) (inj->nb[1]/sizeof(float))) : 0;
+    const int64_t sinj_t = inj ? (inj_scratch ? n_inj : (int64_t) (inj->nb[1]/sizeof(float))) : (sc ? (int64_t) (sc->nb[1]/sizeof(float)) : 0);
     // rows per block: GGML_CUDA_HC_MIX_RPB1 (one token, default 2) and GGML_CUDA_HC_MIX_RPBN (more, default 4; HIP 2)
     static const int rpb1 = getenv("GGML_CUDA_HC_MIX_RPB1") ? atoi(getenv("GGML_CUDA_HC_MIX_RPB1")) : 2;
     // HIP default 2 (llama-moe, 7900 XTX kernel A at 4 tokens: 12.4 us vs 13.4 at 4 rows); CUDA keeps 4
@@ -470,7 +509,8 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     const int rpb = nt == 1 ? rpb1 : rpbn;
     const int n_rows_a = (int) (R + n_inj);
     const dim3 ga((n_rows_a + rpb - 1)/rpb), gb((n_embd + HCF_B_E - 1)/HCF_B_E);
-    const void * wi_d = inj ? inj->src[0]->data : nullptr;
+    const int64_t rsb_h = q8 ? (int64_t) (D/QK8_0)*sizeof(block_q8_0) : (int64_t) D*2;
+    const void * wi_d = inj ? inj->src[0]->data : (sc && n_inj_m > 0 ? (const void *) ((const char *) wd->data + R*rsb_h) : nullptr);
     // scratch inject is packed [n_inj, nt]; the copy needs the destination packed the same way
     if (inj_scratch && sinj_t != (int64_t) (inj->nb[1]/sizeof(float))) {
         return 0;
@@ -478,7 +518,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     const size_t shb = R*nt*sizeof(float);
 #define HCF_LAUNCH_A(NT, RPB, Q) \
     hc_mix_a<NT, RPB, Q><<<ga, HCF_A_THREADS, 0, st>>>(pp, (float *) x->data, (const float *) mul->src[1]->data, \
-        wd->data, wi_d, rs_tmp.get(), lo_d, inj_d, (int) n_embd, (int) R, n_rows_a, eps, sx_t, slo_t, sinj_t)
+        wd->data, wi_d, rs_tmp.get(), lo_d, inj_d, (int) n_embd, (int) R, n_rows_a, eps, sx_t, slo_t, sinj_t, dscale)
 #define HCF_LAUNCH_Q(NT, Q) \
     switch (rpb) { \
         case 4:  HCF_LAUNCH_A(NT, 4, Q); break; \
@@ -487,7 +527,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     } \
     hc_mix_b<NT, Q><<<gb, HCF_B_E*32, shb, st>>>((const float *) x->data, (const float *) mul->src[1]->data, rs_tmp.get(), \
         (const float *) lo_d, wu->data, (float *) mul->data, (float *) pre->data, \
-        inj_scratch ? inj_d : nullptr, inj ? (float *) inj->data : nullptr, (int) (n_inj*nt), \
+        inj_scratch ? inj_d : nullptr, inj ? (float *) inj->data : nullptr, inj ? (int) (n_inj*nt) : 0, \
         (int) n_embd, (int) R, scale, sx_t, sxn_t, slo_t, smx_t)
 #define HCF_LAUNCH(NT) if (q8) { HCF_LAUNCH_Q(NT, true); } else { HCF_LAUNCH_Q(NT, false); }
     switch (nt) {
@@ -668,5 +708,222 @@ int ggml_cuda_gdn_conv_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
     CUDA_CHECK(cudaGetLastError());
     static bool said = false;
     if (!said) { said = true; fprintf(stderr, "ggml_cuda_gdn_conv_fuse: fused %d nodes (%d tails, %d q + %d k heads%s)\n", last - i + 1, tails.n, q_heads, k_heads, stage_in ? ", inputs staged" : ""); }
+    return last - i;
+}
+
+
+// ---- multi-token form of the conv fusion (rebased replay graph, 2026-12-12) ----
+// CONT(TRANSPOSE(cat)) -> SSM_CONV(+SiLU) -> q/k RMS_NORM + SCALE, cat = [C, d_conv-1+n] token-major (history columns then the
+// n new tokens; built and stored into the state earlier in the graph). One block per (head, token); the conv sum, SiLU and
+// norm arithmetic as ssm_conv_f32 and gdn_conv_fused above. GGML_CUDA_GDN_CONV2_FUSE=0 turns it off.
+template <int HD>
+static __global__ void __launch_bounds__(HD) gdn_conv_cat_fused(const float * __restrict__ cat, const int cs, const int cc,
+        const float * __restrict__ w, const int ws, float * __restrict__ y, const int ys,
+        float * __restrict__ qo, const int qs, float * __restrict__ ko, const int ks,
+        const int q_heads, const int k_heads, const float eps_q, const float eps_k,
+        const float sq, const float bq, const float sk, const float bk) {
+    const int head = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, c = head*HD + tid;
+    float x[GCF_DCONV], wr[GCF_DCONV];
+#pragma unroll
+    for (int j = 0; j < GCF_DCONV; ++j) { wr[j] = w[c*ws + j]; x[j] = cat[(t + j)*cs + c*cc]; }
+    float sumf = 0.0f;
+#pragma unroll
+    for (int j = 0; j < GCF_DCONV; ++j) { sumf += x[j]*wr[j]; }
+    sumf += 0.0f;
+    const float v = ggml_cuda_op_silu_single(sumf);
+    y[t*ys + c] = v;
+    const bool is_q = head < q_heads, is_k = !is_q && head < q_heads + k_heads;
+    if (!is_q && !is_k) {
+        return;
+    }
+    float ss = v*v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { ss += ggml_cuda_shfl_xor(ss, o, 32); }
+    __shared__ float s_w[HD/32];
+    if (tid % 32 == 0) { s_w[tid/32] = ss; }
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < HD/32; ++i) { tot += s_w[i]; }
+    const float eps = is_q ? eps_q : eps_k;
+    const float scale = rsqrtf(tot / (float) HD + eps);
+    const float r = scale*v;
+    if (is_q) {
+        qo[t*qs + c] = r*sq + bq;
+    } else {
+        ko[t*ks + c - q_heads*HD] = r*sk + bk;
+    }
+}
+
+#define GC2_FAIL() do { static bool told = false; static const bool dbg = getenv("GGML_CUDA_GDN_CONV_DEBUG") != nullptr; \
+    if (dbg && !told) { told = true; fprintf(stderr, "ggml_cuda_gdn_conv2_fuse: no match at hc-fused.cu:%d (node %d %s)\n", __LINE__, i, cont->name); } \
+    return 0; } while (0)
+int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = getenv("GGML_CUDA_GDN_CONV2_FUSE") == nullptr || atoi(getenv("GGML_CUDA_GDN_CONV2_FUSE")) != 0;
+    // two forms: (a) the replay graph's CONT(TRANSPOSE(cat)) with cat = [C, T] token-major (hook at the CONT; the copy is
+    // skipped), (b) SSM_CONV straight on a channel-major [T, C] input (hook at the SSM_CONV; perplexity / non-replay graphs)
+    const ggml_tensor * cont = cgraph->nodes[i];
+    const bool form_a = cont->op == GGML_OP_CONT && cont->src[0] != nullptr && cont->src[0]->op == GGML_OP_TRANSPOSE;
+    if (!enabled || (!form_a && cont->op != GGML_OP_SSM_CONV)) {
+        return 0;
+    }
+    const ggml_tensor * cat = nullptr, * conv = nullptr;
+    int64_t C, T; int cs, cc;
+    if (form_a) {
+        const ggml_tensor * tr = cont->src[0];
+        cat = tr->src[0];
+        if (cat == nullptr || hcf_base(tr) != hcf_base(cat) || tr->data != cat->data) GC2_FAIL();
+        if (cat->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || cat->nb[0] != sizeof(float) || cat->ne[2] != 1 || cat->ne[3] != 1) GC2_FAIL();
+        C = cat->ne[0]; T = cat->ne[1]; cs = (int) (cat->nb[1]/sizeof(float)); cc = 1;
+        if (cont->ne[0] != T || cont->ne[1] != C) GC2_FAIL();
+    } else {
+        cat = cont->src[0];
+        if (cat->type != GGML_TYPE_F32 || cat->nb[0] != sizeof(float) || cat->ne[2] != 1 || cat->ne[3] != 1) GC2_FAIL();
+        T = cat->ne[0]; C = cat->ne[1]; cs = 1; cc = (int) (cat->nb[1]/sizeof(float));
+    }
+    const int64_t nt = T - (GCF_DCONV - 1);
+    constexpr int HD = 128;
+    if (C % HD != 0 || nt < 1 || nt > 16) GC2_FAIL();
+    const int n = cgraph->n_nodes;
+    const ggml_tensor * silu = nullptr, * rn[2] = {}, * sc[2] = {};
+    int stage = 0, last = -1;
+    if (!form_a) {
+        const ggml_tensor * cw = cont->src[1];
+        if (cont->src[2] != nullptr || cw->type != GGML_TYPE_F32 || cw->ne[0] != GCF_DCONV || cw->ne[1] != C || cw->nb[0] != sizeof(float) ||
+                cont->ne[0] != C || cont->ne[1] != nt || cont->ne[2] != 1 || cont->nb[0] != sizeof(float)) GC2_FAIL();
+        conv = cont; stage = 1;
+    }
+    for (int j = i + 1; j < n && last < 0; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (gcf_skippable(t)) continue;
+        if (stage == 0 && t->op == GGML_OP_SSM_CONV && t->src[0] == cont && t->src[2] == nullptr) {
+            const ggml_tensor * cw = t->src[1];
+            if (cw->type != GGML_TYPE_F32 || cw->ne[0] != GCF_DCONV || cw->ne[1] != C || cw->nb[0] != sizeof(float) ||
+                    t->ne[0] != C || t->ne[1] != nt || t->ne[2] != 1 || t->nb[0] != sizeof(float)) GC2_FAIL();
+            conv = t; stage = 1; continue;
+        }
+        if (stage == 1 && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU && t->src[0] == conv && ggml_is_contiguous(t)) {
+            silu = t; stage = 2; continue;
+        }
+        if ((stage == 2 || stage == 4) && t->op == GGML_OP_RMS_NORM && hcf_base(t->src[0]) == silu && t->src[0]->ne[0] == HD &&
+                t->src[0]->nb[1] == HD*sizeof(float) && t->src[0]->ne[2] == nt && t->src[0]->nb[2] == silu->nb[1] &&
+                t->src[0]->ne[3] == 1 && ggml_is_contiguous(t)) {
+            rn[stage/2 - 1] = t; stage++; continue;
+        }
+        if ((stage == 3 || stage == 5) && t->op == GGML_OP_SCALE && t->src[0] == rn[stage/2 - 1] && ggml_is_contiguous(t)) {
+            sc[stage/2 - 1] = t; stage++;
+            if (stage == 6) last = j;
+            continue;
+        }
+        {
+            static int told = 0; static const bool dbg = getenv("GGML_CUDA_GDN_CONV_DEBUG") != nullptr;
+            if (dbg && told < 4) { told++; fprintf(stderr, "ggml_cuda_gdn_conv2_fuse: stage %d of node %d %s: node %d %s %s src0 %s\n", stage, i,
+                cont->name, j, ggml_op_desc(t), t->name, t->src[0] ? t->src[0]->name : "-"); }
+        }
+        return 0;
+    }
+    if (last < 0) GC2_FAIL();
+    const ggml_tensor * qv = rn[0]->src[0], * kv = rn[1]->src[0];
+    const size_t qoff = (const char *) qv->data - (const char *) silu->data, koff = (const char *) kv->data - (const char *) silu->data;
+    const int q_heads = (int) qv->ne[1], k_heads = (int) kv->ne[1];
+    if (qoff != 0 || koff != (size_t) q_heads*HD*sizeof(float) || (int64_t) (q_heads + k_heads)*HD > C) GC2_FAIL();
+    // not written: cont, conv (if SiLU is not in place), the two norms (if the scales are not in place)
+    if ((form_a && hcf_read_after(cgraph, last, cont)) || (conv->data != silu->data && hcf_read_after(cgraph, last, conv)) ||
+            (rn[0]->data != sc[0]->data && hcf_read_after(cgraph, last, rn[0])) ||
+            (rn[1]->data != sc[1]->data && hcf_read_after(cgraph, last, rn[1]))) GC2_FAIL();
+    // the outputs must not overlap the inputs (cat is dead after the CONT and may be reused) nor each other
+    // (when an output reuses cat's memory, cat is staged into scratch first: blocks would otherwise read columns
+    // another block already overwrote)
+    const ggml_tensor * outs[3] = { silu, sc[0], sc[1] };
+    bool stage_in = false;
+    for (int a = 0; a < 3; ++a) {
+        stage_in = stage_in || hcf_overlap(outs[a], cat);
+        if (hcf_overlap(outs[a], conv->src[1])) GC2_FAIL();
+        for (int b = a + 1; b < 3; ++b) { if (hcf_overlap(outs[a], outs[b])) GC2_FAIL(); }
+    }
+    const float * cat_d = (const float *) cat->data;
+    ggml_cuda_pool_alloc<float> stage_buf(ctx.pool());
+    if (stage_in) {
+        if (!ggml_is_contiguous(cat)) GC2_FAIL();
+        const int ne = (int) ggml_nelements(cat);
+        float * b = stage_buf.alloc(ne);
+        CUDA_CHECK(cudaMemcpyAsync(b, cat->data, ne*sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
+        cat_d = b;
+    }
+    const float eq = ggml_get_op_params_f32(rn[0], 0), ek = ggml_get_op_params_f32(rn[1], 0);
+    const float sq = ggml_get_op_params_f32(sc[0], 0), bq = ggml_get_op_params_f32(sc[0], 1);
+    const float sk = ggml_get_op_params_f32(sc[1], 0), bk = ggml_get_op_params_f32(sc[1], 1);
+    const dim3 grid((unsigned) (C/HD), (unsigned) nt);
+    gdn_conv_cat_fused<HD><<<grid, HD, 0, ctx.stream()>>>(cat_d, cs, cc,
+        (const float *) conv->src[1]->data, (int) (conv->src[1]->nb[1]/sizeof(float)), (float *) silu->data, (int) (silu->nb[1]/sizeof(float)),
+        (float *) sc[0]->data, (int) (sc[0]->nb[2]/sizeof(float)), (float *) sc[1]->data, (int) (sc[1]->nb[2]/sizeof(float)),
+        q_heads, k_heads, eq, ek, sq, bq, sk, bk);
+    CUDA_CHECK(cudaGetLastError());
+    static int said = 0; static const bool dbg2 = getenv("GGML_CUDA_GDN_CONV_DEBUG") != nullptr;
+    if (said == 0 || (dbg2 && said < 6)) { said++; fprintf(stderr, "ggml_cuda_gdn_conv2_fuse: fused %d nodes (staged %d, form %c, %d q + %d k heads, %lld tokens)\n", last - i + 1, (int) stage_in, form_a ? 'a' : 'b', q_heads, k_heads, (long long) nt); }
+    return last - i;
+}
+
+
+// ---- GDN gates (2026-12-12): ADD(alpha, dt_bias) -> SOFTPLUS -> MUL(ssm_a) and SIGMOID(beta) in one kernel ----
+// alpha and beta are views of the same beta_alpha matmul output; per element the same expressions as bin_bcast (x + b, x * a),
+// op_softplus and op_sigmoid (unary.cu), so the outputs are the same bits. GGML_CUDA_GDN_GATES_FUSE=0 turns it off.
+static __global__ void gdn_gates_fused(const float * __restrict__ al, const int sa, const float * __restrict__ be, const int sb,
+        const float * __restrict__ bias, const float * __restrict__ A, float * __restrict__ g, const int sg,
+        float * __restrict__ bs, const int ss, const int H, const int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= H*n) return;
+    const int h = i % H, t = i / H;
+    const float x  = al[t*sa + h] + bias[h];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    g[t*sg + h]  = sp * A[h];
+    bs[t*ss + h] = 1.0f / (1.0f + expf(-be[t*sb + h]));
+}
+
+// beta: [1, H, n, 1] (heads on dim 1, element stride; tokens on dim 2)
+static bool gg_beta_ok(const ggml_tensor * t, const int64_t H, const int64_t n) {
+    return t->type == GGML_TYPE_F32 && t->ne[0] == 1 && t->ne[1] == H && t->ne[2] == n && t->ne[3] == 1 && t->nb[1] == sizeof(float);
+}
+int ggml_cuda_gdn_gates_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = getenv("GGML_CUDA_GDN_GATES_FUSE") == nullptr || atoi(getenv("GGML_CUDA_GDN_GATES_FUSE")) != 0;
+    static const bool dbg = getenv("GGML_CUDA_GDN_CONV_DEBUG") != nullptr;
+    const ggml_tensor * add = cgraph->nodes[i];
+    if (!enabled || add->op != GGML_OP_ADD) return 0;
+    const ggml_tensor * al = add->src[0], * bias = add->src[1];
+    if (al->view_src == nullptr || al->view_src->op != GGML_OP_MUL_MAT) return 0;
+    const ggml_tensor * ba = al->view_src;
+    const int64_t H = al->ne[0], n = al->ne[1];
+    auto f32row = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[2] == 1 && t->ne[3] == 1; };
+    if (!f32row(al) || !f32row(add) || bias->type != GGML_TYPE_F32 || bias->ne[0] != H || ggml_nelements(bias) != H || !ggml_is_contiguous(bias) || n > 64) return 0;
+    const int nn = cgraph->n_nodes;
+    int j = i + 1;
+    auto next = [&]() -> const ggml_tensor * { while (j < nn && gcf_skippable(cgraph->nodes[j])) ++j; return j < nn ? cgraph->nodes[j++] : nullptr; };
+    const ggml_tensor * sp = next();
+    if (!sp || sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || sp->src[0] != add || !f32row(sp)) return 0;
+    const ggml_tensor * mul = next();
+    if (!mul || mul->op != GGML_OP_MUL || !f32row(mul) || mul->ne[0] != H || mul->ne[1] != n) return 0;
+    const ggml_tensor * A = mul->src[0] == sp ? mul->src[1] : (mul->src[1] == sp ? mul->src[0] : nullptr);
+    if (!A || A->type != GGML_TYPE_F32 || A->ne[0] != H || ggml_nelements(A) != H || !ggml_is_contiguous(A)) return 0;
+    const ggml_tensor * sg = next();
+    const int last = j - 1;
+    if (!sg || sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sg->src[0]->view_src != ba ||
+            !gg_beta_ok(sg->src[0], H, n) || !gg_beta_ok(sg, H, n) || !ggml_is_contiguous(sg)) {
+        if (dbg) { static int told = 0; if (told++ < 2) fprintf(stderr, "ggml_cuda_gdn_gates_fuse: no sigmoid after node %d %s (%s)\n", i, add->name, sg ? sg->name : "-"); }
+        return 0;
+    }
+    const ggml_tensor * be = sg->src[0];
+    if (hcf_read_after(cgraph, last, add) || hcf_read_after(cgraph, last, sp)) return 0;
+    // the gate and beta outputs must not overlap the matmul output they read, the weights, or each other
+    if (hcf_overlap(mul, ba) || hcf_overlap(sg, ba) || hcf_overlap(mul, sg) || hcf_overlap(mul, bias) || hcf_overlap(mul, A)) {
+        if (dbg) { static int told = 0; if (told++ < 2) fprintf(stderr, "ggml_cuda_gdn_gates_fuse: overlap at node %d %s\n", i, add->name); }
+        return 0;
+    }
+    const int tot = (int) (H*n);
+    gdn_gates_fused<<<(tot + 127)/128, 128, 0, ctx.stream()>>>((const float *) al->data, (int) (al->nb[1]/sizeof(float)),
+        (const float *) be->data, (int) (be->nb[2]/sizeof(float)), (const float *) bias->data, (const float *) A->data,
+        (float *) mul->data, (int) (mul->nb[1]/sizeof(float)), (float *) sg->data, (int) (sg->nb[2]/sizeof(float)), (int) H, (int) n);
+    CUDA_CHECK(cudaGetLastError());
+    static bool said = false;
+    if (!said) { said = true; fprintf(stderr, "ggml_cuda_gdn_gates_fuse: fused %d nodes (%lld heads x %lld tokens)\n", last - i + 1, (long long) H, (long long) n); }
     return last - i;
 }

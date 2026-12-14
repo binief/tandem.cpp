@@ -1,3 +1,4 @@
+#include <array>
 #include "llama-moe-cache.h"
 #include "llama-moe-iq.h"
 
@@ -419,7 +420,37 @@ struct moe_cache_lru {
                 }
             }
         }
+        // LLAMA_MOE_VRAM_RULE=fetch (hybrid decode, the default since 2026-12-12; =lru the old rule): Strata's fetch/admit rule with per-layer slot caps. Usage += tokens
+        // routed, *= d every `every` windows of the layer; the floor(share x misses) most-used misses are uploaded; one is
+        // cached if usage >= min and >= the usage of the least-used resident of its layer not routed in this window + margin
+        // (or a free slot while the layer is under its cap); the others use transient slots (LLAMA_MOE_FR_TRANSIENT, default
+        // 0: every slot caches) for this call or go to the CPU. Pair hit rate equals Strata's rule (bench/cache_sim.py). LLAMA_MOE_FR="d,every,min,margin" (default 0.7,4,1,0; cache_sim.py)
+        if (const char * r = getenv("LLAMA_MOE_VRAM_RULE"); (r == nullptr || strcmp(r, "lru") != 0) && freq_ld == 0.0) {
+            fr_on = true;
+            if (const char * f = getenv("LLAMA_MOE_FR")) {
+                sscanf(f, "%f,%d,%f,%f", &fr_d, &fr_every, &fr_min, &fr_mg);
+                fr_user = true;
+            }
+            fr_every = std::max(1, fr_every);
+            fr_use.assign((size_t) n_layer*n_expert, 0.0f);
+            fr_nwin.assign(n_layer, 0);
+            t_n = std::max(0, std::min(getenv("LLAMA_MOE_FR_TRANSIENT") ? atoi(getenv("LLAMA_MOE_FR_TRANSIENT")) : 0, n_slots/4));
+        }
     }
+
+    size_t n_pair_routed = 0, n_pair_hit = 0;
+    bool  fr_on = false;
+    bool  fr_floor = getenv("LLAMA_MOE_FR_ROUND") && strcmp(getenv("LLAMA_MOE_FR_ROUND"), "floor") == 0;
+    uint64_t fr_rng = 0x9E3779B97F4A7C15ull;
+    float fr_d = 0.7f, fr_min = 1.0f, fr_mg = 0.0f;
+    bool  fr_user = false;   // LLAMA_MOE_FR set: no automatic margin
+    int   fr_every = 4;
+    int32_t fr_cap = -1;               // slots per layer (the smallest), set at the first plan
+    std::vector<int32_t> fr_capl;      // [il] the layer's slots: (n_slots - t_n) split over the pool's layers, all used
+    std::vector<float>   fr_use;       // [il*n_expert + e]
+    std::vector<int32_t> fr_nwin;      // [il]
+    std::vector<int32_t> fr_res;       // scratch: the layer's residents
+    size_t n_fr_admit = 0, n_fr_reject = 0, n_fr_free = 0;
 
     // transient pool (LLAMA_MOE_VRAM_FREQ_TRANSIENT): the slots, the (layer, expert) pairs mapped to them by the last call
     int32_t t_n = 0;
@@ -668,6 +699,9 @@ struct moe_cache_lru {
 
         count_hot(il);
         int32_t * slots = slot_map[il];
+        // (token, expert) pairs of decode-size calls and those found in VRAM (Strata's metric: hits / all routed pairs)
+        const bool pdec = n_used > 0 && n_ids <= (size_t) 8*n_used;
+        if (pdec) n_pair_routed += n_ids;
         const bool freq = freq_ld > 0.0 && share > 0.0;
         if (freq) {
             freq_t += freq_dt;
@@ -685,11 +719,93 @@ struct moe_cache_lru {
             if (slots[e] >= 0) {
                 touch(slots[e]);
                 n_hit++;
+                if (pdec) n_pair_hit += count[e];
             } else if (tail_rank > 0 && skipped && min_rank[e] >= tail_rank) {
                 skipped->push_back(e);
             } else {
                 misses.push_back(e);
             }
+        }
+        if (fr_on && share > 0.0 && n_used > 0 && n_ids <= (size_t) 8*n_used) {
+            if (fr_cap < 0) {
+                int32_t nl = 0;
+                for (int32_t * m : slot_map) nl += m != nullptr;
+                const int32_t avail = n_slots - t_n, base = std::max(1, avail / std::max(1, nl)), rem = avail - base*nl;
+                fr_cap = base;
+                fr_capl.assign(slot_map.size(), base);
+                int32_t j = 0;
+                for (size_t l = 0; l < slot_map.size(); ++l) {
+                    if (slot_map[l] != nullptr) fr_capl[l] = base + (j++ < rem ? 1 : 0);
+                }
+            }
+            float * use = fr_use.data() + (size_t) il*n_expert;
+            for (int32_t e : uniq) use[e] += (float) count[e];
+            // share x misses copies per window, rounded at random (floor + 1 with the fraction's probability) so the share holds
+            // on average when share x misses < 1: with floor, DS4.1 (6 experts per token, share 0.15, 4-6 misses) copied
+            // nothing after the free slots filled (cache_sim pair hit 31% vs 80%; Qwen4 8 GB and Qwen3.8 24 GB +0.4 points, CPU
+            // experts -8% / -23%). LLAMA_MOE_FR_ROUND=floor: the old rule
+            const double xf = share*misses.size();
+            size_t n_fetch = (size_t) std::floor(xf);
+            if (!fr_floor) {
+                fr_rng ^= fr_rng << 13; fr_rng ^= fr_rng >> 7; fr_rng ^= fr_rng << 17;   // xorshift64, fixed seed: reproducible runs
+                n_fetch += (double) (fr_rng >> 11) * (1.0/9007199254740992.0) < xf - std::floor(xf);
+            }
+            n_fetch = std::min(misses.size(), n_fetch);
+            std::stable_sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) { return use[a] > use[b]; });
+            fr_res.clear();
+            for (int32_t e = 0; e < n_expert; ++e) {
+                if (slots[e] >= t_n) fr_res.push_back(e);   // cached (not a transient slot of this call)
+            }
+            fkeep.clear();
+            for (size_t i = 0; i < misses.size(); ++i) {
+                const int32_t e = misses[i];
+                int32_t s = -1;
+                if (i < n_fetch && use[e] >= fr_min) {
+                    if ((int32_t) fr_res.size() < fr_capl[il] && head >= 0 && key_of[head] < 0) {
+                        s = head;
+                        n_fr_free++;
+                    } else {
+                        int32_t v = -1;
+                        for (int32_t r : fr_res) {
+                            if (seen[r] == seen_gen) continue;   // routed in this window
+                            if (v < 0 || use[r] < use[v]) v = r;
+                        }
+                        if (v >= 0 && use[e] >= use[v] + fr_mg) {
+                            s = slots[v];
+                            fr_res.erase(std::find(fr_res.begin(), fr_res.end(), v));
+                        }
+                    }
+                }
+                if (s >= 0) {
+                    const int32_t vk = key_of[s];
+                    if (vk >= 0) {
+                        slot_map[vk / n_expert][vk % n_expert] = -1;
+                    }
+                    key_of[s] = il*n_expert + e;
+                    slots[e] = s;
+                    touch(s);
+                    fills.push_back({ e, s, vk });
+                    fr_res.push_back(e);
+                    n_fr_admit++;
+                    continue;
+                }
+                if (i < n_fetch && t_n > 0 && (int32_t) tlive.size() < t_n) {
+                    const int32_t ts = (int32_t) tlive.size();
+                    slots[e] = ts;
+                    tlive.push_back({ il, e });
+                    fills.push_back({ e, ts, -1, true });
+                    n_transient++;
+                    n_fr_reject++;
+                    continue;
+                }
+                n_fr_reject += i < n_fetch;
+                fkeep.push_back(e);
+            }
+            misses.swap(fkeep);
+            if (++fr_nwin[il] % fr_every == 0) {
+                for (int32_t e = 0; e < n_expert; ++e) use[e] *= fr_d;
+            }
+            return;
         }
         const size_t n_admit = std::min(misses.size(), (size_t) std::lround(share*misses.size()));
         std::stable_sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) { return count[a] > count[b]; });
@@ -1964,6 +2080,16 @@ struct llama_moe_cache::impl {
 #endif
     size_t n_up_late = 0;
     std::vector<uint8_t> up_late;
+    // LLAMA_MOE_FETCHK=1 (test build, off): the hybrid uploads are copied by Strata's fetch_blobs kernel (SMs read the pinned
+    // experts) instead of one DMA copy per piece. fk_ring: pinned lists, FK_RING calls x 4 tensors x (src, dst2) + counts
+    int  fk_mode = -1;   // -1 not decided, 0 off, 1 on
+    using fk_fn_t = void (*)(ggml_backend_t, const unsigned long long *, const int32_t *, void *, size_t, const unsigned long long *);
+    fk_fn_t fk_fn = nullptr;
+    ggml_backend_buffer_ptr fk_buf;
+    uint8_t * fk_base = nullptr;
+    int  fk_slot = 0, fk_nmax = 0;
+    static constexpr int FK_RING = 16, FK_TENS = 4;
+    uint64_t n_fk_calls = 0, n_fk_blobs = 0;
 #ifdef __linux__
     std::vector<unsigned char> mc_vec;
     // all pages of [p, p + n) in RAM
@@ -2019,6 +2145,10 @@ struct llama_moe_cache::impl {
     double rule_t_cpu = 0.0;
     size_t rule_n_cpu = 0;
     double rule_R_last = 0.0;
+    float  fr_auto_mg = 0.0f;      // fetch rule margin set from the measured costs (share_update)
+    double fr_auto_ratio = 0.0;
+    double fr_R_slow = 0.0;
+    int    n_fr_auto = 0;
     double rule_R_ema  = 0.0;  // v0.5.2: the rule uses a smoothed CPU rate (one window swung 11-20 GB/s on DS4.1 Maya-S)
     // auto mode A/B gate: the CPU path has a fixed cost per layer (reading the expert input back, a second split for cpu_out),
     // so when few experts miss it is slower than uploading them all; every so often the gate runs a probe window with the CPU
@@ -2225,6 +2355,38 @@ struct llama_moe_cache::impl {
     bool    la_all = false;                 // LLAMA_MOE_LOOKA_ALL=1: also in decode ubatches without the CPU path (gate off)
     size_t  n_la_all_jobs = 0;
     bool    la_pred_on = false;             // the graphs compute the next layer's predicted experts (lookahead or pre-read)
+    // LLAMA_MOE_EARLY=1 (hybrid decode, experiment): an early copy of the next layer's most predicted uncached expert into a
+    // spare slot of the group (slot 0, outside the LRU list), issued when this layer's CPU job ends (RAM idle), on its own
+    // stream after this layer's uploads. If the next layer's plan uploads that expert, its fill takes the spare slot (no
+    // copy) and the victim's slot becomes the spare: the cache's admissions and evictions are unchanged, only the bytes
+    // arrive earlier. A wrong guess costs one copy in idle time and nothing else.
+    bool    ea_on = false;
+    ggml_backend_t       ea_backend = nullptr;
+    ggml_backend_event_t ea_up_ev = nullptr, ea_ev = nullptr;
+    std::vector<int32_t> ea_spare;          // [group] the spare slot, -1 before the first plan
+    std::atomic<int>     ea_st{0};          // 0 none, 1 requested, 2 issuing, 3 issued
+    int32_t ea_src = -1, ea_tl = -1, ea_e = -1, ea_g = -1;
+    size_t  n_ea_req = 0, n_ea_issued = 0, n_ea_used = 0, n_ea_late = 0, n_ea_none = 0, n_ea_routed_cpu = 0;
+    double  t_ea_issue_us = 0.0;
+    // LLAMA_MOE_FR_PRED=B / LLAMA_MOE_FR_IDLE=X (with LLAMA_MOE_VRAM_RULE=fetch, hybrid decode): an idle-time copy queue. At a
+    // layer's plan (after its slot map went to the device): up to B of the next layer's predicted experts (each token's top 8 of
+    // the in-graph lookahead, most predicted first) that pass the fetch rule against that layer's least-used resident outside the
+    // prediction (usage + LLAMA_MOE_FR_PBONUS, default 0), walking down the list; then up to X of this layer's experts the CPU
+    // computed in this window that pass the rule against the least-used resident not routed in it. Each takes its victim's slot
+    // in the cache at once (maps updated); the CPU worker copies them on a side stream right after the layer's job (RAM idle),
+    // behind the layer's uploads. Every plan first makes sure the queue was issued and the compute stream waits for it.
+    bool    fq_on = false;
+    int     fq_pred = 0, fq_idle = 0;
+    float   fq_pbonus = 0.0f;
+    bool    fq_pprob  = false;   // LLAMA_MOE_FR_PPROB=1: bonus = share of the window's tokens predicting the expert (x PBONUS if set)
+    ggml_backend_t       fq_backend = nullptr;
+    ggml_backend_event_t fq_up_ev = nullptr, fq_ev = nullptr;
+    struct fq_copy { int32_t ig, il, e, slot; };
+    std::vector<fq_copy> fq_list;
+    std::atomic<int>     fq_st{0};          // 0 none, 1 queued, 2 issuing, 3 issued (the compute stream has not waited yet)
+    int32_t fq_src = -1;
+    size_t  n_fq_pred = 0, n_fq_idle = 0, n_fq_pred_used = 0, n_fq_idle_used = 0, n_fq_self = 0, n_fq_skip = 0;
+    std::vector<std::vector<uint8_t>> fq_mark;   // [group][slot] 1 prefetched, 2 idle fill, not used yet
     // LLAMA_MOE_PREREAD=1 (hybrid decode): after its job, the CPU pool reads the predicted experts of the next layer that are not
     // cached (the ones the CPU will likely compute) into its caches, using RAM bandwidth that is idle between jobs; a new job
     // stops it within one 64 KiB chunk. Lossless (only a read)
@@ -2453,6 +2615,8 @@ struct llama_moe_cache::impl {
     std::vector<uint8_t> pf_on_cpu;
     // CPU job phases (us, summed): wake (job posted to worker start), prep (pairs, input quantization), A (gate/up), A2, B (down), post
     double t_ph[6] = {};
+    // LLAMA_MOE_LAYER_PROF=1 (measurement): the decode CPU job per layer index: phases (wake, prep, A, A2, B), experts, calls
+    std::vector<std::array<double, 7>> lprof;
     double t_hot[2] = {}; size_t n_hot = 0;
     // LLAMA_MOE_HOT_SAVE=<path>: at exit, one line "layer expert calls" per expert the decode plans selected, most calls first:
     // the hot list for LLAMA_MOE_HOT_LIST (collect it with the prompts the box will serve)
@@ -2936,8 +3100,16 @@ struct llama_moe_cache::impl {
             hybrid       = true;
             hybrid_auto  = strcmp(s, "auto") == 0;
             hybrid_share = hybrid_auto ? 0.25 : std::clamp(atof(s), 0.0, 1.0);
-            if (hybrid_auto && getenv("LLAMA_MOE_GATE_START") && atoi(getenv("LLAMA_MOE_GATE_START")) == 0) {
-                gate_on = path_on = false; // testing: the gate starts with the CPU path off
+            // the gate starts with the CPU path off (2026-12-14; LLAMA_MOE_GATE_START=1: on, as before). Starting on, the fetch rule
+            // shapes the cache for "on", and a 48-ubatch probe of "off" must upload what that cache never admitted, so "off" kept
+            // losing and the CPU path stuck (pcbox1 Qwen3.8 24 GB: W1 191.3 mean, 1 of 4 runs stuck at 185 tok/s 6k/16k decode);
+            // starting off: 198.5 (+3.8%), one probe, 0 of 4 stuck. Where the CPU path pays (small caches) a probe of "on" wins
+            // by 15% or more and the gate switches
+            if (hybrid_auto && !(getenv("LLAMA_MOE_GATE_START") && atoi(getenv("LLAMA_MOE_GATE_START")) != 0)) {
+                gate_on = path_on = false;
+                // the first probe early (48 ubatches, not 256; LLAMA_MOE_GATE_FIRST): where the CPU path pays, the off stretch
+                // before it uploaded every miss (Qwen4 3 GB 124.1 vs 130.3 starting on, DS4.1 24 GB 25.97 vs 26.63)
+                gate_hold = getenv("LLAMA_MOE_GATE_FIRST") ? std::max(8, atoi(getenv("LLAMA_MOE_GATE_FIRST"))) : 48;
             }
             if (const char * lk = getenv("LLAMA_MOE_LATE")) {
                 late_k = std::clamp(atoi(lk), 0, 10);
@@ -3193,7 +3365,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: uploaded experts are marked cold in the page cache (LLAMA_MOE_COLD=1)\n", __func__);
         }
 #endif
-        if ((getenv("LLAMA_MOE_LOOKA") && atoi(getenv("LLAMA_MOE_LOOKA")) > 0) || (getenv("LLAMA_MOE_PREREAD") && atoi(getenv("LLAMA_MOE_PREREAD")) > 0) || fault_pred > 0) {
+        if ((getenv("LLAMA_MOE_LOOKA") && atoi(getenv("LLAMA_MOE_LOOKA")) > 0) || (getenv("LLAMA_MOE_PREREAD") && atoi(getenv("LLAMA_MOE_PREREAD")) > 0) || fault_pred > 0 ||
+                (getenv("LLAMA_MOE_EARLY") && atoi(getenv("LLAMA_MOE_EARLY")) > 0) ||
+                (getenv("LLAMA_MOE_FR_PRED") && atoi(getenv("LLAMA_MOE_FR_PRED")) > 0)) {
             rb_la = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, max_batch*64); // la_k <= 64
         }
         if (pf) {
@@ -3548,11 +3722,13 @@ struct llama_moe_cache::impl {
                     }
                 }
                 const char * a = getenv("LLAMA_MOE_LOOKA");
+                const bool ea_env = (getenv("LLAMA_MOE_EARLY") && atoi(getenv("LLAMA_MOE_EARLY")) > 0) ||
+                                    (getenv("LLAMA_MOE_FR_PRED") && atoi(getenv("LLAMA_MOE_FR_PRED")) > 0);
                 preread =getenv("LLAMA_MOE_PREREAD") && atoi(getenv("LLAMA_MOE_PREREAD")) > 0 && use_kernel;
-                if ((((a && atoi(a) > 0) || preread || fault_pred > 0) && hybrid && devices.size() == 1 && !doorbell && rb_la) ||
+                if ((((a && atoi(a) > 0) || preread || fault_pred > 0 || ea_env) && hybrid && devices.size() == 1 && !doorbell && rb_la) ||
                         (preread && hybrid && devices.size() == 1 && doorbell)) {
                 la_budget = a && !doorbell ? std::max(0, atoi(a)) : 0;
-                la_k = la_budget > 0 ? 8 : doorbell ? 4 : 12;
+                la_k = la_budget > 0 || (ea_env && !preread) ? 8 : doorbell ? 4 : 12;
                 if (const char * k = getenv("LLAMA_MOE_LOOKA_K")) {
                     la_k = std::clamp(atoi(k), 1, 64);
                 }
@@ -3608,6 +3784,39 @@ struct llama_moe_cache::impl {
                 }
                 }
             }
+            fq_pred = getenv("LLAMA_MOE_FR_PRED") ? std::max(0, atoi(getenv("LLAMA_MOE_FR_PRED"))) : 0;
+            fq_idle = getenv("LLAMA_MOE_FR_IDLE") ? std::max(0, atoi(getenv("LLAMA_MOE_FR_IDLE"))) : 0;
+            fq_pprob  = getenv("LLAMA_MOE_FR_PPROB") && atoi(getenv("LLAMA_MOE_FR_PPROB")) != 0;
+            fq_pbonus = getenv("LLAMA_MOE_FR_PBONUS") ? (float) atof(getenv("LLAMA_MOE_FR_PBONUS")) : (fq_pprob ? 1.0f : 0.0f);
+            if ((fq_pred > 0 || fq_idle > 0) && hybrid && devices.size() == 1 && !doorbell && !groups.empty() && groups[0].lru.fr_on) {
+                if (fq_pred > 0 && !la_pred_on) fq_pred = 0;
+                ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
+                fq_backend = ggml_backend_dev_init(dev, nullptr);
+                fq_up_ev   = fq_backend ? ggml_backend_event_new(dev) : nullptr;
+                fq_ev      = fq_backend ? ggml_backend_event_new(dev) : nullptr;
+                if (fq_backend && fq_up_ev && fq_ev && (fq_pred > 0 || fq_idle > 0)) {
+                    fq_on = true;
+                    fq_mark.resize(groups.size());
+                    for (size_t ig = 0; ig < groups.size(); ++ig) fq_mark[ig].assign(groups[ig].n_slots, 0);
+                    LLAMA_LOG_INFO("%s: fetch rule idle-time copies: up to %d predicted next-layer experts (usage bonus %.2f%s) and %d CPU-computed experts per layer, copied after the layer's CPU job\n",
+                        __func__, fq_pred, fq_pbonus, fq_pprob ? " x share of tokens predicting" : "", fq_idle);
+                } else {
+                    LLAMA_LOG_WARN("%s: fetch rule idle-time copies: no second backend or events, off\n", __func__);
+                }
+            }
+            if (!fq_on && getenv("LLAMA_MOE_EARLY") && atoi(getenv("LLAMA_MOE_EARLY")) > 0 && la_pred_on && la_budget == 0 && hybrid && devices.size() == 1 && !doorbell) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
+                ea_backend = ggml_backend_dev_init(dev, nullptr);
+                ea_up_ev   = ea_backend ? ggml_backend_event_new(dev) : nullptr;
+                ea_ev      = ea_backend ? ggml_backend_event_new(dev) : nullptr;
+                if (ea_backend && ea_up_ev && ea_ev) {
+                    ea_on = true;
+                    ea_spare.assign(groups.size(), -1);
+                    LLAMA_LOG_INFO("%s: LLAMA_MOE_EARLY: the next layer's most predicted uncached expert (each token's top %d) is copied into a spare slot when a layer's CPU job ends\n", __func__, la_k);
+                } else {
+                    LLAMA_LOG_WARN("%s: LLAMA_MOE_EARLY: no second backend or events for the device, off\n", __func__);
+                }
+            }
             const char * am = getenv("LLAMA_MOE_ARENA_MIB") ? getenv("LLAMA_MOE_ARENA_MIB") : store_auto ? "auto" : nullptr;
             const char * ft = getenv("LLAMA_MOE_FAULT_THREADS");
             // LLAMA_MOE_ARENA_MIB=auto: store mode, the arena is the experts' RAM copy (see moe_arena::drop_page_cache)
@@ -3651,6 +3860,27 @@ struct llama_moe_cache::impl {
                         const size_t room = arena_auto_room(cma, rsv);
                         const size_t all = arena->all_bytes();
                         size = std::min(all, room);
+                        // one copy per expert (store mode, exclusive): the experts the VRAM cache holds need no RAM slot, so
+                        // the arena needs all - VRAM + slack for the copy-backs; the rest stays page cache (Qwen4 n-gram table:
+                        // pcbox 16 GB card + 16 GB RAM, 12 GiB pinned for 9.5 needed, 16k prompt 22.6 -> 11.6 s mean, W1 260 -> 266
+                        // , 2026-12-14). LLAMA_MOE_ARENA_TRIM=0: off; =N: N MiB of slack (default 512; 1024: 16k 14.9 s, 512: 11.6 s, W1 equal).
+                        const bool excl_next = am_auto && (!getenv("LLAMA_MOE_ARENA_EXCL") || atoi(getenv("LLAMA_MOE_ARENA_EXCL")) != 0);
+                        const char * trim_env = getenv("LLAMA_MOE_ARENA_TRIM");
+                        const long long trim_mib = trim_env ? atoll(trim_env) : 512;
+                        if (excl_next && trim_mib > 0) {
+                            size_t vram = 0;
+                            for (const group & g : groups) {
+                                if (g.n_slots <= 0 || g.layers.empty()) continue;
+                                const size_t per = g.host_bytes / ((size_t) g.layers.size() * (size_t) g.ref[0]->ne[2]);
+                                vram += (size_t) g.n_slots * per;
+                            }
+                            const size_t need = (all > vram ? all - vram : 0) + ((size_t) trim_mib << 20);
+                            if (vram > 0 && need < size) {
+                                LLAMA_LOG_INFO("%s: arena trim: %.1f GiB instead of %.1f (all experts %.1f - VRAM cache %.1f + slack %.1f GiB); %.1f GiB left to the page cache (LLAMA_MOE_ARENA_TRIM=0: off)\n",
+                                    __func__, need/1073741824.0, size/1073741824.0, all/1073741824.0, vram/1073741824.0, trim_mib/1024.0, (size - need)/1073741824.0);
+                                size = need;
+                            }
+                        }
                         LLAMA_LOG_INFO("%s: arena auto: %.1f GiB of expert pages dropped from the page cache, %.1f GiB available (CMA %.1f GiB not counted), reserve %.1f GiB, all experts %.1f GiB\n",
                             __func__, n_drop/1073741824.0, (room + rsv)/1073741824.0, cma/1073741824.0, rsv/1073741824.0, all/1073741824.0);
                     }
@@ -3662,6 +3892,23 @@ struct llama_moe_cache::impl {
                         arena_store = am_auto;
                         arena->async_reads = am_auto && (!getenv("LLAMA_MOE_ARENA_ASYNC") || atoi(getenv("LLAMA_MOE_ARENA_ASYNC")) != 0);
                         arena_excl = am_auto && (!getenv("LLAMA_MOE_ARENA_EXCL") || atoi(getenv("LLAMA_MOE_ARENA_EXCL")) != 0);
+                        // store mode keeps LRU unless LLAMA_MOE_VRAM_RULE=fetch is set: the early copy-back takes the next victims
+                        // from the LRU list, and the fetch rule evicts others (pcbox 64 GB DS4.1 IQ2_XS, 2026-12-13: early copy-backs
+                        // 233k -> 40k, 385 -> 1478 GiB copied back, CPU job 987 -> 1489 us, -7% tok/s)
+                        if (arena_excl && !(getenv("LLAMA_MOE_VRAM_RULE") && strcmp(getenv("LLAMA_MOE_VRAM_RULE"), "fetch") == 0)) {
+                            bool any = false;
+                            for (auto & gr : groups) {
+                                any = any || gr.lru.fr_on;
+                                gr.lru.fr_on = false;
+                            }
+                            if (any) {
+                                LLAMA_LOG_INFO("%s: store mode: the VRAM cache keeps the LRU rule (LLAMA_MOE_VRAM_RULE=fetch: the fetch rule)\n", __func__);
+                            }
+                            if (fq_on) {
+                                fq_on = false;
+                                LLAMA_LOG_INFO("%s: store mode: fetch rule idle-time copies off (they need the fetch rule)\n", __func__);
+                            }
+                        }
                         if (arena_excl && devices.size() == 1 && getenv("LLAMA_MOE_ARENA_EARLY") && atoi(getenv("LLAMA_MOE_ARENA_EARLY")) != 0) {
                             wb_backend = ggml_backend_dev_init(ggml_backend_get_device(devices[0].backend), nullptr);
                             if (wb_backend && getenv("LLAMA_MOE_ARENA_EARLY_EV") && atoi(getenv("LLAMA_MOE_ARENA_EARLY_EV")) != 0) {
@@ -4243,6 +4490,62 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the idle-time copy queue (see fq_on): issued by the worker after the layer's job, or by the caller if the job ended first
+    void fq_issue() {
+        int exp = 1;
+        if (!fq_st.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+            return;
+        }
+        // the side stream already waits for the layer's uploads (queued by the plan, see fq_up_ev)
+        for (const fq_copy & c : fq_list) {
+            group & g = groups[c.ig];
+            const layer & ln = layers[c.il];
+            for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
+                const ggml_tensor * w = ln.experts[ip];
+                const size_t esz = w->nb[2];
+                ggml_backend_tensor_set_async(fq_backend, g.banks[ip], (const uint8_t *) w->data + (size_t) c.e*esz, (size_t) c.slot*esz, esz);
+            }
+        }
+        ggml_backend_event_record(fq_ev, fq_backend);
+        fq_st.store(3, std::memory_order_release);
+    }
+    // before any plan (or slot lending): the queue is issued and the compute stream (or the host) waits for it
+    void fq_flush(ggml_backend_t be, bool host) {
+        if (!fq_on) return;
+        int st = fq_st.load(std::memory_order_acquire);
+        if (st == 1) {
+            fq_issue();
+            n_fq_self++;
+        }
+        while ((st = fq_st.load(std::memory_order_acquire)) == 2) {
+        }
+        if (st == 3) {
+            if (host) ggml_backend_synchronize(fq_backend); else ggml_backend_event_wait(be, fq_ev);
+            fq_st.store(0, std::memory_order_release);
+        }
+    }
+
+    // the worker, after a layer's CPU job: the early copy requested by that layer's plan (see ea_on)
+    void ea_issue() {
+        int exp = 1;
+        if (!ea_st.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        group & g = groups[ea_g];
+        const layer & ln = layers[ea_tl];
+        // the side stream already waits for the uploads of the layer whose job just ended (queued by the plan, see ea_up_ev)
+        for (size_t ip = 0; ip < ln.experts.size(); ++ip) {
+            const ggml_tensor * w = ln.experts[ip];
+            const size_t esz = w->nb[2];
+            ggml_backend_tensor_set_async(ea_backend, g.banks[ip], (const uint8_t *) w->data + (size_t) ea_e*esz, (size_t) ea_spare[ea_g]*esz, esz);
+        }
+        ggml_backend_event_record(ea_ev, ea_backend);
+        n_ea_issued++;
+        t_ea_issue_us += ggml_time_us() - t0;
+        ea_st.store(3, std::memory_order_release);
+    }
+
     void worker_loop() {
         pin_self(0);
         for (;;) {
@@ -4252,6 +4555,8 @@ struct llama_moe_cache::impl {
                 return;
             }
             bool pr = false;
+            bool ea_do = false;
+            bool fq_do = false;
             for (;;) {
                 compute_cpu(layers[il]);
                 if (layers[il].pf_job) {
@@ -4272,12 +4577,20 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 pr = preread && pr_ready.exchange(false, std::memory_order_relaxed) && !layers[il].pf_job;
+                ea_do = ea_on && ea_st.load(std::memory_order_acquire) == 1 && ea_src == il;
+                fq_do = fq_on && fq_st.load(std::memory_order_acquire) == 1 && fq_src == il;
                 if (pr) {
                     pr_running.store(true, std::memory_order_release); // before job_done: the callback that sees it done waits for this
                 }
                 job_layer.store(-1, std::memory_order_relaxed);
                 job_done.store(true, std::memory_order_release);
                 break;
+            }
+            if (ea_do) {
+                ea_issue();
+            }
+            if (fq_do) {
+                fq_issue();
             }
             if (pr) {
                 run_preread();
@@ -5420,6 +5733,38 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_DEBUG("llama_moe_cache: hybrid share %.2f -> %.2f (rule: link %.1f GB/s, CPU %.1f GB/s)\n", old, hybrid_share, link_gbs, R);
             }
             rule_R_last = R;
+            // fetch rule margin from cost vs gain (2026-12-13): R / link = upload time / CPU time for the same expert. Cheap
+            // uploads (ratio < 1.5): margin 0, decay 0.7 (Qwen4 8 GB pcbox ratio 1.1-1.35: margin 0 106.3 vs margin 1-2
+            // 100.3-102.1 tok/s; Qwen3.8 pcbox1 0.65-0.7: margins within 1%). Expensive (DS4.1 pcbox1 unpinned, 2.0): margin
+            // 1.2 x ratio (whole steps, at least 2), decay 0.85: margin 3 27.16 vs margin 0 24.12, LRU 25.07. Hysteresis 1.4 / 1.6.
+            // LLAMA_MOE_FR (user parameters) turns it off
+            {
+                // the ratio only ratchets up: the CPU rate is low while the cache is cold and moves with the load the margin
+                // itself creates (v2 flipped 2 <-> 3, once back to 0: DS4.1 pcbox1 25.8 tok/s, 202 GB uploaded)
+                // from a slower average of the CPU rate (0.9 / 0.1 per update): one high reading took v3 from 3 to 4
+                fr_R_slow = fr_R_slow > 0.0 ? 0.9*fr_R_slow + 0.1*R_win : R_win;
+                const double ratio = std::max(fr_auto_ratio, fr_R_slow/link_gbs);
+                const bool on = ratio >= 1.6;
+                // whole steps of 1.2 x ratio: 1.5 x ratio in 0.5 steps went 2.5 -> 4.0 as the CPU rate rose (ratio 1.7 -> 2.6)
+                // and gave 26.3 vs 27.1 tok/s for a fixed margin 3 (DS4.1 pcbox1, uploads 151-156 vs 95-126 GB)
+                const float mg = on ? (float) std::max(2.0, std::round(1.2*ratio)) : 0.0f;
+                if (mg != fr_auto_mg) {
+                    bool any = false;
+                    for (auto & gr : groups) {
+                        if (gr.lru.fr_on && !gr.lru.fr_user) {
+                            gr.lru.fr_mg = mg;
+                            gr.lru.fr_d  = mg > 0.0f ? 0.85f : 0.7f;
+                            any = true;
+                        }
+                    }
+                    if (any && n_fr_auto++ < 8) {
+                        LLAMA_LOG_INFO("llama_moe_cache: fetch rule margin %.1f, decay %.2f (upload / CPU cost %.2f: CPU %.1f GB/s, link %.1f GB/s)\n",
+                            mg, mg > 0.0f ? 0.85 : 0.7, ratio, fr_R_slow, link_gbs);
+                    }
+                    fr_auto_mg = mg;
+                }
+                fr_auto_ratio = ratio;
+            }
             return;
         }
         if (wait > idle + 5.0) {
@@ -5942,6 +6287,7 @@ struct llama_moe_cache::impl {
         const int64_t t0 = ggml_time_us();
         wb_sync();
         ggml_backend_t be = devices[0].backend;
+        fq_flush(be, true);
         ggml_backend_synchronize(be);
         std::lock_guard<std::mutex> lock(mtx);
         if (db_swap > 0 || db_async > 0) {
@@ -6458,6 +6804,7 @@ struct llama_moe_cache::impl {
             wb_sync(gpu_only_arena(hyb) ? backend : nullptr);
         }
         const int64_t ts1 = ggml_time_us();
+        fq_flush(backend, false);
         if (pre) {
             ids.swap(lh.pre_ids);
             n_merged++;
@@ -6490,6 +6837,18 @@ struct llama_moe_cache::impl {
 
         if (hybrid_auto && !shadow) {
             gate_step(il, (int64_t) ids.size()/n_expert_used, hyb, ts1);
+        }
+        // LLAMA_MOE_ROUTE_TRACE=<path> (measurement): every decode plan call (<= 8 tokens) as int16 records
+        // [layer, n_ids, n_expert_used, ids...] (token-major, best rank first per token), for cache rule simulations
+        {
+            static FILE * rt = [] { const char * p = getenv("LLAMA_MOE_ROUTE_TRACE"); return p ? fopen(p, "wb") : nullptr; }();
+            if (rt && ids.size() <= (size_t) 8*n_expert_used) {
+                int16_t h[3] = { (int16_t) il, (int16_t) ids.size(), (int16_t) n_expert_used };
+                fwrite(h, sizeof(h), 1, rt);
+                for (int32_t e : ids) { const int16_t v = (int16_t) e; fwrite(&v, 2, 1, rt); }
+                static int n_fl = 0;
+                if (++n_fl % 4000 == 0) fflush(rt);
+            }
         }
 
         if (hyb && flag_mode) {
@@ -6531,6 +6890,17 @@ struct llama_moe_cache::impl {
                     GGML_ABORT("layer %d (hm %d, pre %d, excl %zu, n_expert %d): id %d out of range; ids %s", il, (int) hm, (int) pre,
                         il < (int32_t) excl.size() ? excl[il].size() : (size_t) 0, g.lru.n_expert, e, d.c_str());
                 }
+            }
+            if (ea_on && !(arena && (arena_store || arena_excl)) && ea_spare[l.ig] < 0) {
+                // the spare: slot 0 (prompt-time lending takes the top of the group), emptied and out of the LRU list
+                moe_cache_lru & L = g.lru;
+                const int32_t k0 = L.key_of[0];
+                if (k0 >= 0) {
+                    L.slot_map[k0 / L.n_expert][k0 % L.n_expert] = -1;
+                    L.key_of[0] = -1;
+                }
+                L.unlink(0);
+                ea_spare[l.ig] = 0;
             }
             const bool ip_on = inplace_n > 0 && !shadow && (int64_t) ids.size() <= inplace_max*n_expert_used;
             g.lru.plan_hybrid(il, pk.data(), pk.size(), shadow ? 0.0 : (ip_on && inplace_share >= 0.0 ? inplace_share : cur_share()),
@@ -6601,6 +6971,55 @@ struct llama_moe_cache::impl {
             }
         } else if (const std::vector<int32_t> & pk = kept_ids(il, ids); !g.lru.plan(il, pk.data(), pk.size(), fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+        size_t ea_used_now = 0;
+        if (ea_on) {
+            int st = ea_st.load(std::memory_order_acquire);
+            if (st == 1) {
+                int exp = 1;
+                if (ea_st.compare_exchange_strong(exp, 0, std::memory_order_acq_rel)) {
+                    n_ea_late += ea_tl == il; // the job ended before the request (or no job ran): no copy
+                    st = 0;
+                } else {
+                    st = exp;
+                }
+            }
+            while (st == 2) {
+                st = ea_st.load(std::memory_order_acquire);
+            }
+            if (st == 3) {
+                if (ea_tl == il && hyb && !shadow && !(arena && (arena_store || arena_excl)) && ea_spare[l.ig] >= 0) {
+                    bool used = false;
+                    for (size_t i = 0; i < fills.size(); ++i) {
+                        if (fills[i].expert != ea_e || fills[i].transient) {
+                            continue;
+                        }
+                        // the fill takes the spare (already holding the expert); its slot becomes the spare
+                        moe_cache_lru & L = g.lru;
+                        const int32_t s = fills[i].slot, ss = ea_spare[l.ig];
+                        L.key_of[ss] = L.key_of[s];
+                        L.key_of[s]  = -1;
+                        L.slot_map[il][ea_e] = ss;
+                        const int32_t pv = L.prev[s], nx = L.next[s];
+                        L.prev[ss] = pv;
+                        L.next[ss] = nx;
+                        if (pv >= 0) L.next[pv] = ss; else L.head = ss;
+                        if (nx >= 0) L.prev[nx] = ss; else L.tail = ss;
+                        L.prev[s] = L.next[s] = -1;
+                        ea_spare[l.ig] = s;
+                        fills.erase(fills.begin() + (std::ptrdiff_t) i);
+                        ggml_backend_event_wait(backend, ea_ev);
+                        n_ea_used++;
+                        ea_used_now++;
+                        used = true;
+                        break;
+                    }
+                    if (!used && std::find(lh.cpu_experts.begin(), lh.cpu_experts.end(), ea_e) != lh.cpu_experts.end()) {
+                        n_ea_routed_cpu++; // routed, but the plan gave it to the CPU
+                    }
+                }
+                ea_st.store(0, std::memory_order_release);
+            }
         }
         const int64_t tu0 = ggml_time_us();
         if (willneed) {
@@ -6787,11 +7206,49 @@ struct llama_moe_cache::impl {
         const bool order = (up_order || order_arena) && hyb && ids.size() <= (size_t) 8*n_expert_used;
         // the pieces left for the second pass, decided once (a piece can land in RAM between the passes)
         up_late.assign(order ? l.experts.size()*fills.size() : 0, 0);
+        if (fk_mode < 0) {
+            fk_mode = 0;
+            const char * e = getenv("LLAMA_MOE_FETCHK");
+            if (e && atoi(e) > 0) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                fk_fn = reg ? (fk_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_fetch_blobs") : nullptr;
+                ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+                fk_nmax = (int) layers[il].experts[0]->ne[2];
+                const size_t per_call = (size_t) FK_TENS*(16 + 2*(size_t) fk_nmax*sizeof(unsigned long long));
+                if (fk_fn && hbt) {
+                    fk_buf.reset(ggml_backend_buft_alloc_buffer(hbt, (size_t) FK_RING*per_call + 64));
+                }
+                if (fk_buf) {
+                    fk_base = (uint8_t *) ggml_backend_buffer_get_base(fk_buf.get());
+                    fk_mode = 1;
+                }
+                LLAMA_LOG_INFO("%s: LLAMA_MOE_FETCHK: %s (Strata's fetch_blobs kernel copies the hybrid uploads)\n", __func__, fk_mode ? "on" : "unavailable, off");
+            }
+        }
+        const bool fk_on = fk_mode == 1 && !order && !fills.empty() && (int) fills.size() <= fk_nmax && l.experts.size() <= (size_t) FK_TENS;
+        uint8_t * fk_call = nullptr;
+        if (fk_on) {
+            const size_t per_call = (size_t) FK_TENS*(16 + 2*(size_t) fk_nmax*sizeof(unsigned long long));
+            fk_call = fk_base + (size_t) fk_slot*per_call;
+            fk_slot = (fk_slot + 1) % FK_RING;
+            n_fk_calls++;
+        }
         for (int pass = 0; pass < (order ? 2 : 1); ++pass)
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            const bool fk_use = fk_on && expert_size % 16 == 0;
+            int32_t            * fk_cnt = nullptr;
+            unsigned long long * fk_src = nullptr, * fk_dst = nullptr;
+            int32_t fk_n = 0;
+            if (fk_use) {
+                uint8_t * b = fk_call + ip*(16 + 2*(size_t) fk_nmax*sizeof(unsigned long long));
+                fk_cnt = (int32_t *) b;
+                fk_src = (unsigned long long *) (b + 16);
+                fk_dst = fk_src + fk_nmax;
+            }
             for (size_t i = 0; i < fills.size();) {
                 if (order_arena) {
                     uint8_t & late = up_late[ip*fills.size() + i];
@@ -6823,6 +7280,13 @@ struct llama_moe_cache::impl {
                     }
                 }
 #endif
+                if (fk_use && p == nullptr) {
+                    for (size_t j = 0; j < n; ++j) {
+                        fk_src[fk_n] = (unsigned long long) ((const uint8_t *) w->data + (fills[i].expert + j)*expert_size);
+                        fk_dst[fk_n] = (unsigned long long) ((uint8_t *) bank->data + (fills[i].slot + j)*expert_size);
+                        fk_n++;
+                    }
+                } else
                 ggml_backend_tensor_set_async(backend, bank, p ? p : (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
 #ifdef __linux__
                 if (cold_on && p == nullptr && ids.size() <= (size_t) 8*n_expert_used) {
@@ -6838,6 +7302,11 @@ struct llama_moe_cache::impl {
 #endif
                 bytes += n*expert_size;
                 i += n;
+            }
+            if (fk_use && fk_n > 0) {
+                *fk_cnt = fk_n;
+                fk_fn(backend, fk_src, fk_cnt, nullptr, expert_size, fk_dst);
+                n_fk_blobs += fk_n;
             }
         }
         if (excl_on) {
@@ -6896,6 +7365,38 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set_async(backend, dst, lh.map_pin->data, 0, ggml_nbytes(dst));
             bytes += late_copy(il, lh, g);
         }
+        if (ea_on && hyb && !shadow && !(arena && (arena_store || arena_excl)) && ids.size() <= (size_t) 8*n_expert_used && lh.la_pred != nullptr &&
+                il + 1 < (int32_t) layers.size() && layers[il + 1].ig == l.ig && la_gi[il + 1] != nullptr && ea_spare[l.ig] >= 0 &&
+                ea_st.load(std::memory_order_acquire) == 0) {
+            // the next layer's most predicted uncached expert: tokens predicting it (each token's top la_k), then the best rank
+            const int32_t * sm = g.lru.slot_map[il + 1];
+            const int32_t * pr = (const int32_t *) rb_la->data;
+            const int64_t k = lh.la_pred->ne[0], nt = ggml_nelements(lh.la_pred)/k;
+            int32_t best_e = -1;
+            int64_t best_c = 0, best_r = 1 << 30;
+            for (int64_t t = 0; t < nt; ++t) {
+                for (int64_t r = 0; r < k; ++r) {
+                    const int32_t e = pr[t*k + r];
+                    if (e < 0 || e >= g.lru.n_expert || sm[e] >= 0) continue;
+                    int64_t c = 0, rb = r;
+                    for (int64_t t2 = 0; t2 < nt; ++t2) {
+                        for (int64_t r2 = 0; r2 < k; ++r2) {
+                            if (pr[t2*k + r2] == e) { c++; rb = std::min(rb, r2); break; }
+                        }
+                    }
+                    if (c > best_c || (c == best_c && rb < best_r)) { best_e = e; best_c = c; best_r = rb; }
+                }
+            }
+            if (best_e >= 0) {
+                ggml_backend_event_record(ea_up_ev, backend);
+                ggml_backend_event_wait(ea_backend, ea_up_ev);   // now, on this thread (see fq_up_ev)
+                ea_tl = il + 1; ea_e = best_e; ea_g = l.ig; ea_src = il;
+                n_ea_req++;
+                ea_st.store(1, std::memory_order_release);
+            } else {
+                n_ea_none++;
+            }
+        }
         if (hyb && cpu_after_up) {
             if (lh.up_wait) {
                 if (up_ev == nullptr) {
@@ -6922,7 +7423,7 @@ struct llama_moe_cache::impl {
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
-        st.misses += fills.size() + fills_late.size() + (hyb ? lh.cpu_experts.size() : 0);
+        st.misses += fills.size() + fills_late.size() + (hyb ? lh.cpu_experts.size() : 0) + ea_used_now;
         st.bytes  += bytes;
 
         if (!hyb) {
@@ -6974,6 +7475,102 @@ struct llama_moe_cache::impl {
                 std::copy(lh.map_dev.begin(), lh.map_dev.end(), (int32_t *) lh.map_pin->data);
             }
             ggml_backend_tensor_set_async(backend, dst, lh.map_pin->data, 0, ggml_nbytes(dst));
+        }
+        if (fq_on && hyb && !shadow && g.lru.fr_on && ids.size() <= (size_t) 8*n_expert_used && fq_st.load(std::memory_order_acquire) == 0) {
+            moe_cache_lru & L = g.lru;
+            const int32_t ne = L.n_expert;
+            // first use of queued experts (statistics)
+            {
+                const int32_t * sm = L.slot_map[il];
+                for (int32_t e : ids) {
+                    if (e >= 0 && e < ne && sm[e] >= L.t_n && fq_mark[l.ig][sm[e]]) {
+                        (fq_mark[l.ig][sm[e]] == 1 ? n_fq_pred_used : n_fq_idle_used)++;
+                        fq_mark[l.ig][sm[e]] = 0;
+                    }
+                }
+            }
+            fq_list.clear();
+            auto residents = [&](int32_t tl, std::vector<int32_t> & out) {
+                out.clear();
+                const int32_t * sm = L.slot_map[tl];
+                for (int32_t e = 0; e < ne; ++e) if (sm[e] >= L.t_n) out.push_back(e);
+            };
+            // takes a slot for (tl, e) with usage u under the rule; excl: residents that must not be the victim
+            auto take = [&](int32_t tl, int32_t e, float u, std::vector<int32_t> & res, const std::function<bool(int32_t)> & excl, uint8_t mark) {
+                const float * use = L.fr_use.data() + (size_t) tl*ne;
+                if (u < L.fr_min) return false;
+                int32_t s = -1;
+                if ((int32_t) res.size() < L.fr_capl[tl] && L.head >= 0 && L.key_of[L.head] < 0) {
+                    s = L.head;
+                } else {
+                    int32_t v = -1;
+                    for (int32_t r : res) {
+                        if (excl(r)) continue;
+                        if (v < 0 || use[r] < use[v]) v = r;
+                    }
+                    if (v < 0 || u < use[v] + L.fr_mg) return false;
+                    s = L.slot_map[tl][v];
+                    res.erase(std::find(res.begin(), res.end(), v));
+                }
+                const int32_t vk = L.key_of[s];
+                if (vk >= 0) L.slot_map[vk / ne][vk % ne] = -1;
+                L.key_of[s] = tl*ne + e;
+                L.slot_map[tl][e] = s;
+                L.touch(s);
+                res.push_back(e);
+                fq_mark[l.ig][s] = mark;
+                fq_list.push_back({ l.ig, tl, e, s });
+                return true;
+            };
+            std::vector<int32_t> res;
+            // the next layer's predicted experts, most predicted first
+            const int32_t tl = il + 1;
+            if (fq_pred > 0 && lh.la_pred != nullptr && tl < (int32_t) layers.size() && layers[tl].ig == l.ig && la_gi[tl] != nullptr && L.fr_capl.size() > (size_t) tl) {
+                const int32_t * pr = (const int32_t *) rb_la->data;
+                const int64_t k = lh.la_pred->ne[0], nt = ggml_nelements(lh.la_pred)/k;
+                std::vector<int32_t> cand, cnt(ne, 0), best(ne, 1 << 20);
+                for (int64_t t = 0; t < nt; ++t) {
+                    for (int64_t r = 0; r < k; ++r) {
+                        const int32_t e = pr[t*k + r];
+                        if (e < 0 || e >= ne) continue;
+                        if (cnt[e]++ == 0) cand.push_back(e);
+                        best[e] = std::min<int32_t>(best[e], (int32_t) r);
+                    }
+                }
+                std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : best[a] < best[b]; });
+                residents(tl, res);
+                const float * use = L.fr_use.data() + (size_t) tl*ne;
+                int got = 0;
+                for (int32_t e : cand) {
+                    if (got >= fq_pred) break;
+                    if (L.slot_map[tl][e] >= 0) continue;
+                    const float bonus = fq_pprob ? fq_pbonus * (float) cnt[e] / (float) nt : fq_pbonus;
+                    if (take(tl, e, use[e] + bonus, res, [&](int32_t r) { return cnt[r] > 0; }, 1)) { got++; n_fq_pred++; } else n_fq_skip++;
+                }
+            }
+            // this layer's CPU-computed experts that earn a slot (delayed admission)
+            if (fq_idle > 0 && !lh.cpu_experts.empty() && L.fr_capl.size() > (size_t) il) {
+                std::vector<int32_t> c(lh.cpu_experts.begin(), lh.cpu_experts.end());
+                const float * use = L.fr_use.data() + (size_t) il*ne;
+                std::stable_sort(c.begin(), c.end(), [&](int32_t a, int32_t b) { return use[a] > use[b]; });
+                std::vector<uint8_t> routed(ne, 0);
+                for (int32_t e : ids) if (e >= 0 && e < ne) routed[e] = 1;
+                residents(il, res);
+                int got = 0;
+                for (int32_t e : c) {
+                    if (got >= fq_idle) break;
+                    if (!take(il, e, use[e], res, [&](int32_t r) { return routed[r] != 0; }, 2)) break;   // monotone in usage
+                    got++; n_fq_idle++;
+                }
+            }
+            if (!fq_list.empty()) {
+                // the side stream waits for this layer's uploads now, on this thread: ROCm refuses a wait (or a host sync) on an
+                // event whose stream has since begun a graph capture, as when the worker issued it later (cfl1 2026-12-13)
+                ggml_backend_event_record(fq_up_ev, backend);
+                ggml_backend_event_wait(fq_backend, fq_up_ev);
+                fq_src = il;
+                fq_st.store(1, std::memory_order_release);
+            }
         }
         n_cpu_experts += lh.cpu_experts.size();
         lh.planned = true;
@@ -7228,7 +7825,7 @@ struct llama_moe_cache::impl {
             if (t_on > 0.0 && t_off > 0.0) {
                 on = t_on < 0.98*t_off;
             }
-            gate_hold = on == gate_on ? std::min(2*gate_hold, 4096) : 256;
+            gate_hold = on == gate_on ? std::min(std::max(2*gate_hold, 256), 4096) : 256;
             // a probe of the losing state costs its whole window (at 4 GiB, 48 ubatches that upload every miss): when one state
             // wins by 15% or more, wait 8x longer before the next probe (LLAMA_MOE_GATE_BACKOFF=0: the old schedule)
             static const bool backoff = !getenv("LLAMA_MOE_GATE_BACKOFF") || atoi(getenv("LLAMA_MOE_GATE_BACKOFF")) != 0;
@@ -7710,6 +8307,16 @@ struct llama_moe_cache::impl {
         tp4 = ggml_time_us();
         t_ph[0] += tp0 - l.t_start; t_ph[1] += tp1 - tp0; t_ph[2] += tp2 - tp1; t_ph[3] += tp3 - tp2; t_ph[4] += tp4 - tp3;
         n_ph++;
+        {
+            static const bool lp = getenv("LLAMA_MOE_LAYER_PROF") && atoi(getenv("LLAMA_MOE_LAYER_PROF")) != 0;
+            if (lp) {
+                const size_t li = (size_t) (&l - layers.data());
+                if (lprof.size() < layers.size()) lprof.resize(layers.size(), std::array<double, 7>{});
+                auto & a = lprof[li];
+                a[0] += tp0 - l.t_start; a[1] += tp1 - tp0; a[2] += tp2 - tp1; a[3] += tp3 - tp2; a[4] += tp4 - tp3;
+                a[5] += l.cpu_experts.size(); a[6] += 1;
+            }
+        }
     }
 
     // worker thread: the weighted sum of the experts of layer l that the CPU computes, into l.out [n_embd, n_tokens]
@@ -7828,6 +8435,13 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        {
+            size_t pr = 0, ph = 0;
+            for (const group & g : groups) { pr += g.lru.n_pair_routed; ph += g.lru.n_pair_hit; }
+            if (pr > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: decode (token, expert) pairs: %zu routed, %zu found in VRAM (%.2f%%)\n", pr, ph, 100.0*ph/pr);
+            }
+        }
         if (has_hot) {
             LLAMA_LOG_INFO("llama_moe_cache: FP4 hot set: %zu hot lookups merged into their cold lookup (no second sync), %zu hot CPU jobs queued behind the cold one, %zu lookups wrote the split's masks, %zu hot lookups in their cold split\n",
                 n_merged, n_queued, n_hmask, n_onesplit);
@@ -7838,6 +8452,10 @@ struct llama_moe_cache::impl {
                 n_fetch_ubatches, n_fetch_inplace, n_fetch_admitted, t_fetch_us/nu, t_fetch_end_us/nu, t_fetch_helper_us/nu);
         }
         for (const group & g : groups) {
+            if (g.lru.fr_on) {
+                LLAMA_LOG_INFO("llama_moe_cache: fetch rule (use *= %.2f every %d windows, min %.2f, margin %.2f): %d slots per layer, %zu cached (%zu into free slots), %zu fetched but not cached (%zu in %d transient slots)\n",
+                    g.lru.fr_d, g.lru.fr_every, g.lru.fr_min, g.lru.fr_mg, g.lru.fr_cap, g.lru.n_fr_admit, g.lru.n_fr_free, g.lru.n_fr_reject, g.lru.n_transient, g.lru.t_n);
+            }
             if (g.lru.freq_ld > 0.0) {
                 LLAMA_LOG_INFO("llama_moe_cache: frequency cache (decay %.4f per step): %zu admitted misses colder than every resident, %zu of them uploaded to the %d transient slots, the rest on the CPU\n",
                     std::exp(-g.lru.freq_ld), g.lru.n_freq_rejected, g.lru.n_transient, g.lru.t_n);
@@ -7918,6 +8536,12 @@ struct llama_moe_cache::impl {
             const double n = std::max<size_t>(n_hybrid_calls, 1);
             LLAMA_LOG_INFO("llama_moe_cache: hybrid per layer call (us): sync %.1f, plan+uploads %.1f, until cpu_out %.1f, wait for CPU %.1f, CPU job %.1f (%zu calls)\n",
                 t_sync_us/n, t_upload_us/n, t_gap_us/n, t_wait_us/n, t_cpu_us/n, n_hybrid_calls);
+            for (size_t li = 0; li < lprof.size(); ++li) {
+                const auto & a = lprof[li];
+                if (a[6] == 0) continue;
+                LLAMA_LOG_INFO("llama_moe_cache: layer prof %3zu: wake %.1f prep %.1f A %.1f A2 %.1f B %.1f us, %.2f CPU experts, %.0f jobs\n",
+                    li, a[0]/a[6], a[1]/a[6], a[2]/a[6], a[3]/a[6], a[4]/a[6], a[5]/a[6], a[6]);
+            }
             LLAMA_LOG_INFO("llama_moe_cache: plan+uploads split (us): plan %.1f, read-ahead and checks %.1f, wait for the CPU worker and lookahead %.1f, copies %.1f (%.2f MiB per call, %.2f GB/s)\n",
                 t_up_plan_us/n, t_up_ensure_us/n, t_up_wait_us/n, t_up_copy_us/n, up_bytes/n/1048576.0, up_bytes/std::max(t_up_copy_us, 1.0)/1e3);
             if (up_order || (ready_first && arena_store)) {
@@ -7991,6 +8615,17 @@ struct llama_moe_cache::impl {
                     n_pr_used, n_pr_cpu, 100.0*n_pr_used/std::max<size_t>(n_pr_cpu, 1), 100.0*n_pr_used/std::max<size_t>(n_pr_experts, 1));
             }
         }
+        if (fq_on) {
+            LLAMA_LOG_INFO("llama_moe_cache: fetch rule idle-time copies: %zu predicted (%zu used, %.1f%%; %zu candidates failed the rule), %zu delayed admissions (%zu used, %.1f%%), %zu issued by the caller\n",
+                n_fq_pred, n_fq_pred_used, 100.0*n_fq_pred_used/std::max<size_t>(n_fq_pred, 1), n_fq_skip, n_fq_idle, n_fq_idle_used,
+                100.0*n_fq_idle_used/std::max<size_t>(n_fq_idle, 1), n_fq_self);
+        }
+        if (ea_on) {
+            LLAMA_LOG_INFO("llama_moe_cache: early copy (LLAMA_MOE_EARLY): %zu requested, %zu copied, %zu used by an upload (%.1f%% of copied), "
+                "%zu routed but given to the CPU, %zu not copied in time, %zu layers with no uncached prediction, %.1f us per issue\n",
+                n_ea_req, n_ea_issued, n_ea_used, 100.0*n_ea_used/std::max<size_t>(n_ea_issued, 1), n_ea_routed_cpu, n_ea_late, n_ea_none,
+                t_ea_issue_us/std::max<size_t>(n_ea_issued, 1));
+        }
         if (la_backend) {
             LLAMA_LOG_INFO("llama_moe_cache: lookahead: %zu jobs, %zu experts prefetched, %zu used (%.1f%%), %zu stopped at the running layer, %zu cancelled, "
                 "%.1f us per job, callbacks waited %.1f us in all, %zu stream waits\n", n_la_jobs, n_la_issued, n_la_useful, 100.0*n_la_useful/std::max<size_t>(n_la_issued, 1),
@@ -8006,6 +8641,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: prefill share: %zu layer calls, %zu of %zu missed experts on the CPU (%zu pairs), CPU %.0f us per expert, GPU %.0f us per upload (last), "
                 "per layer: plan %.0f us, CPU job %.0f us, GPU waited %.0f us, %zu mismatches, %zu experts read ahead by the fault threads\n",
                 n_pf_layers, n_pf_cpu, n_pf_stream, n_pf_pairs, pf_c_us, pf_g_us, t_pf_plan_us/n_pf_layers, t_pf_job_us/n_pf_layers, t_pf_wait_us/n_pf_layers, n_pf_mismatch, n_pf_touch);
+        }
+        if (n_fk_calls > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: LLAMA_MOE_FETCHK: %llu calls, %llu experts copied by fetch_blobs\n", (unsigned long long) n_fk_calls, (unsigned long long) n_fk_blobs);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);

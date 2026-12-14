@@ -1,3 +1,8 @@
+#include <unordered_set>
+#include <thread>
+#include <deque>
+#include <condition_variable>
+#include <mutex>
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -535,8 +540,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0 && win_ple) {
         ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
+        // LLAMA_PLE_LATE=1: leave the gather where its first user (the first PLE layer) pulls it in, so a CPU-side gather of
+        // a table that stays on the CPU path runs while the GPU computes the layers before it, not ahead of the whole step
+        static const bool ple_late = getenv("LLAMA_PLE_LATE") && atoi(getenv("LLAMA_PLE_LATE")) != 0;
+        if (!ple_late) {
+            // make sure ple_emb and build_inp_embd are in the same graph split
+            ggml_build_forward_expand(gf, ple_emb);
+        }
     }
 
     ggml_tensor * inpL = lm_first() ? build_inp_embd(model.tok_embd) : nullptr;
@@ -1425,6 +1435,100 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// the row ids of one token: ctx[0] is the token, ctx[s] its predecessor s positions back (EOS-cut already applied)
+static void qwen4exp_ple_rows_of(const llama_hparams & hparams, const int64_t * ctx, int32_t * out) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+// LLAMA_PLE_PREFETCH_DRAFT (default on; 0 = off): rows of tokens known before the verify (the last sampled token, each
+// draft) are read in by a helper thread while the drafts run, so the verify's CPU gather finds them in memory. A hint only:
+// a wrong guess costs I/O, never results. Rows already read are remembered so set_input skips their madvise.
+namespace {
+struct ple_pf_state {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::pair<const ggml_tensor *, std::vector<int32_t>>> q;
+    std::unordered_set<int32_t> done;   // rows read in recently (cleared when large)
+    bool started = false;
+};
+// never destroyed: the detached worker waits on it through exit
+ple_pf_state & ple_pf() { static ple_pf_state * st = new ple_pf_state(); return *st; }
+bool ple_pf_enabled() {
+    static const bool on = getenv("LLAMA_PLE_PREFETCH_DRAFT") == nullptr || atoi(getenv("LLAMA_PLE_PREFETCH_DRAFT")) != 0;
+    return on;
+}
+void ple_pf_worker() {
+    auto & st = ple_pf();
+    for (;;) {
+        std::pair<const ggml_tensor *, std::vector<int32_t>> r;
+        {
+            std::unique_lock<std::mutex> lk(st.mu);
+            st.cv.wait(lk, [&] { return !st.q.empty(); });
+            r = std::move(st.q.front());
+            st.q.pop_front();
+        }
+        const ggml_tensor * t = r.first;
+        llama_prefetch_rows(t, r.second.data(), r.second.size());
+        // touch every page: the reads finish here, on this thread
+        const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+        const char * base = (const char *) t->data;
+        unsigned acc = 0;
+        for (int32_t row : r.second) {
+            const volatile char * p = base + (size_t) row * t->nb[1];
+            for (size_t off = 0; off < row_bytes; off += 4096) acc += p[off];
+            acc += p[row_bytes - 1];
+        }
+        (void) acc;
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.done.size() > 65536) st.done.clear();
+        st.done.insert(r.second.begin(), r.second.end());
+    }
+}
+}
+
+void llama_ple_prefetch(const struct llama_model * model, const llama_token * window, int32_t n_window, int32_t n_new) {
+    if (!model || !ple_pf_enabled() || n_new <= 0 || n_window < n_new) return;
+    const auto & hparams = model->hparams;
+    const ggml_tensor * ple = model->per_layer_tok_embd;
+    if (hparams.ple_n_heads == 0 || !ple || !model->can_prefetch.count(ple)) return;
+    const int64_t n_gram = hparams.ple_ngram_size, n_heads = hparams.ple_n_heads, eos = hparams.ple_eos_token_id;
+    std::vector<int32_t> idx(n_heads * n_new);
+    std::vector<int64_t> ctx(n_gram);
+    for (int32_t i = 0; i < n_new; ++i) {
+        const int32_t p = n_window - n_new + i;
+        ctx[0] = window[p];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = (cut || p - s < 0) ? LLAMA_TOKEN_NULL : window[p - s];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        qwen4exp_ple_rows_of(hparams, ctx.data(), idx.data() + (size_t) i * n_heads);
+    }
+    auto & st = ple_pf();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        std::vector<int32_t> need;
+        for (int32_t r : idx) if (r >= 0 && r < ple->ne[1] && !st.done.count(r)) need.push_back(r);
+        if (need.empty()) return;
+        if (!st.started) { st.started = true; std::thread(ple_pf_worker).detach(); }
+        if (st.q.size() < 16) st.q.emplace_back(ple, std::move(need));
+    }
+    st.cv.notify_one();
+}
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
@@ -1496,26 +1600,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             ctx[s] = cut ? eos : t;
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows_of(hparams, ctx.data(), idx.data() + i * n_heads);
     }
+    (void) per_gram;
 
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            if (ple_pf_enabled()) {
+                // rows the draft-time prefetch already read need no hint
+                std::vector<int32_t> need;
+                {
+                    auto & st = ple_pf();
+                    std::lock_guard<std::mutex> lk(st.mu);
+                    for (int32_t r : idx) if (!st.done.count(r)) need.push_back(r);
+                }
+                llama_prefetch_rows(ple, need.data(), need.size());
+            } else {
+                llama_prefetch_rows(ple, idx.data(), idx.size());
+            }
         }
     }
 

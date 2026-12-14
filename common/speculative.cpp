@@ -2369,6 +2369,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // llama_ple_prefetch for the newest token of (prompt tail, id_last, drafts)
+    void ple_window(const llama_tokens & prompt, llama_token id_last, const llama_tokens * drafts) {
+        const llama_model * mt = llama_get_model(params.ctx_tgt);
+        llama_tokens w;
+        const size_t n_tail = std::min<size_t>(prompt.size(), 8);
+        w.insert(w.end(), prompt.end() - n_tail, prompt.end());
+        w.push_back(id_last);
+        if (drafts) w.insert(w.end(), drafts->begin(), drafts->end());
+        // 8 tail tokens cover every predecessor (n-gram <= 8); a shorter prompt starts at the sequence start, where a
+        // missing predecessor reads as EOS, as in set_input
+        llama_ple_prefetch(mt, w.data(), (int32_t) w.size(), 1);
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -2430,6 +2443,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
             i_last[seq_id] = idx;
+
+            // the verify's first token is known now: read its hash-embedding rows in while the drafts run
+            if (dp.prompt) {
+                ple_window(*dp.prompt, dp.id_last, nullptr);
+            }
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
@@ -2575,6 +2593,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+
+                if (dp.prompt) {
+                    ple_window(*dp.prompt, dp.id_last, &result);
+                }
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);

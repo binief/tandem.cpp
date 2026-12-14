@@ -14,6 +14,8 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#include <strings.h>
+#include <thread>
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1535,6 +1537,38 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // LLAMA_MTP_EXPERT_TYPE=<type> (e.g. q4_K; 0 = off): the experts of an MTP (nextn) layer that go to a device are
+    // requantized while loading (dequantized rows, then quantized). The draft only proposes tokens and the target verifies
+    // them, so this changes acceptance at most, never the output; the VRAM saved goes to the MoE cache.
+    if (const char * te = getenv("LLAMA_MTP_EXPERT_TYPE"); te && *te && strcmp(te, "0") != 0 &&
+            hparams.n_layer_nextn > 0 && tn.bid >= (int) hparams.n_layer() &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) &&
+            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ggml_backend_buft_is_host(buft) && !is_lazy) {
+        ggml_type dt = GGML_TYPE_COUNT;
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            const char * name = ggml_type_name((ggml_type) t);
+            if (name && strcasecmp(name, te) == 0) { dt = (ggml_type) t; break; }
+        }
+        const ggml_type st = t_meta.type;
+        if (dt == GGML_TYPE_COUNT) {
+            static bool warned = false;
+            if (!warned) { warned = true; LLAMA_LOG_WARN("%s: LLAMA_MTP_EXPERT_TYPE=%s is not a type, ignored\n", __func__, te); }
+        } else if (dt != st && ggml_get_type_traits(st)->to_float != nullptr && !ggml_quantize_requires_imatrix(dt) &&
+                   t_meta.ne[0] % ggml_blck_size(dt) == 0 && ggml_type_size(dt) * ggml_blck_size(st) < ggml_type_size(st) * ggml_blck_size(dt)) {
+            t_meta.type  = dt;
+            t_meta.nb[0] = ggml_type_size(dt);
+            t_meta.nb[1] = ggml_row_size(dt, t_meta.ne[0]);
+            for (int d = 2; d < GGML_MAX_DIMS; ++d) t_meta.nb[d] = t_meta.nb[d-1] * t_meta.ne[d-1];
+            buft = buft_for_tensor(&t_meta);
+            if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
+                throw std::runtime_error(format("LLAMA_MTP_EXPERT_TYPE: no device buffer for %s as %s", tn.str().c_str(), ggml_type_name(dt)));
+            }
+            requant[tn.str()] = st;
+            LLAMA_LOG_INFO("%s: %s requantized %s -> %s at load (LLAMA_MTP_EXPERT_TYPE): %.1f -> %.1f MiB\n", __func__,
+                tn.str().c_str(), ggml_type_name(st), ggml_type_name(dt), ggml_nbytes(cur)/1048576.0, ggml_nbytes(&t_meta)/1048576.0);
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1890,6 +1924,50 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (auto rq = requant.find(ggml_get_name(cur)); rq != requant.end()) {
+            // read the file's rows, dequantize, quantize to the tensor's type, upload (see create_tensor)
+            const ggml_type st = rq->second;
+            const size_t src_size = ggml_nbytes(weight->tensor);
+            std::vector<uint8_t> src;
+            const uint8_t * sp = nullptr;
+            if (use_mmap) {
+                sp = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+            } else {
+                src.resize(src_size);
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(src.data(), src_size);
+                sp = src.data();
+            }
+            const int64_t n_per_row = cur->ne[0];
+            const int64_t nrows     = ggml_nrows(cur);
+            const size_t  src_row   = ggml_row_size(st, n_per_row);
+            const size_t  dst_row   = ggml_row_size(cur->type, n_per_row);
+            std::vector<uint8_t> dst(n_size);
+            const ggml_to_float_t to_float = ggml_get_type_traits(st)->to_float;
+            const int n_thr = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> workers;
+            const int64_t chunk = (nrows + n_thr - 1) / n_thr;
+            for (int t = 0; t < n_thr; ++t) {
+                const int64_t r0 = t * chunk, r1 = std::min(nrows, r0 + chunk);
+                if (r0 >= r1) break;
+                workers.emplace_back([&, r0, r1] {
+                    std::vector<float> f((size_t) n_per_row * 64);
+                    for (int64_t r = r0; r < r1; r += 64) {
+                        const int64_t nr = std::min<int64_t>(64, r1 - r);
+                        for (int64_t i = 0; i < nr; ++i) {
+                            to_float(sp + (size_t) (r + i) * src_row, f.data() + (size_t) i * n_per_row, n_per_row);
+                        }
+                        ggml_quantize_chunk(cur->type, f.data(), dst.data() + (size_t) r * dst_row, 0, nr, n_per_row, nullptr);
+                    }
+                });
+            }
+            for (auto & w : workers) w.join();
+            ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+            size_done += src_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
