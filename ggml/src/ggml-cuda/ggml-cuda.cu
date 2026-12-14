@@ -540,6 +540,14 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
+// tandem.cpp: the legacy pools (no VMM: ROCm by default) keep every buffer they allocated; after a long prompt they hold the
+// batch's temporaries (Qwen4-35B, 16k prompt, RX 7900 XTX: ~1.4 GB), and an allocation outside the pool (a graph's compute
+// buffer) then fails although the pool's cached buffers are free. ggml_cuda_leg_pools_flush() releases them (registry below)
+struct ggml_cuda_pool_leg;
+static std::mutex                        g_leg_pools_mutex;
+static std::vector<ggml_cuda_pool_leg *> g_leg_pools;
+static size_t ggml_cuda_leg_pools_flush(int device);
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
 
@@ -556,9 +564,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
         device(device) {
+        std::lock_guard<std::mutex> lock(g_leg_pools_mutex);
+        g_leg_pools.push_back(this);
     }
 
     ~ggml_cuda_pool_leg() {
+        {
+            std::lock_guard<std::mutex> lock(g_leg_pools_mutex);
+            g_leg_pools.erase(std::remove(g_leg_pools.begin(), g_leg_pools.end(), this), g_leg_pools.end());
+        }
         clear_pool();
         GGML_ASSERT(pool_size == 0);
     }
@@ -864,6 +878,28 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
         pool_size -= size;
     }
 };
+
+// releases the cached (unused) buffers of every legacy pool on the device; returns the bytes released
+static size_t ggml_cuda_leg_pools_flush(int device) {
+    std::lock_guard<std::mutex> lock(g_leg_pools_mutex);
+    size_t freed = 0;
+    bool synced = false;
+    for (ggml_cuda_pool_leg * p : g_leg_pools) {
+        if (p->device != device || p->pool_size == 0) {
+            continue;
+        }
+        if (!synced) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            synced = true;
+        }
+        const size_t before = p->pool_size;
+        p->clear_pool();
+        p->invalidate_cuda_graphs();
+        freed += before - p->pool_size;
+    }
+    return freed;
+}
 
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context & ctx,
                                                                                int                         device,
@@ -1375,6 +1411,19 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err == cudaErrorMemoryAllocation) {
+        // tandem.cpp: the legacy pools' cached temporaries may hold the memory (see g_leg_pools): release them and retry once
+        (void)cudaGetLastError();
+        const size_t freed = ggml_cuda_leg_pools_flush(buft_ctx->device);
+        if (freed > 0) {
+            static std::atomic<int> n_logged{0};
+            if (n_logged++ < 4) {
+                GGML_LOG_INFO("%s: allocating %.2f MiB on device %d: released %.2f MiB of cached pool buffers and retried\n", __func__,
+                    size / 1024.0 / 1024.0, buft_ctx->device, freed / 1024.0 / 1024.0);
+            }
+            err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+        }
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();

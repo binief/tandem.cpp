@@ -3,6 +3,15 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.7.2 (2026-12-15)
+
+- **Fix: long prompts crashed on AMD GPUs.** The automatic expert cache left too little GPU memory for a long prompt's
+  temporary buffers on ROCm, and the server stopped with "out of memory". It now keeps room for them. Qwen4-35B, RX 7900 XTX
+  24 GB + 64 GB: 16k-token prompts start in 7.8 s; decode 173 tok/s (was 179 for short chats, at the cost of 1.2 GB of
+  cache). `LLAMA_MOE_PROMPT_RESERVE_MIB` sets the room by hand. NVIDIA cards are unchanged.
+- If a GPU allocation still runs out of memory, cached temporary buffers are released and it is retried once, instead of
+  stopping the server.
+
 ## v0.7.1 (2026-12-15)
 
 - **Fix: builds on Windows again.** v0.7.0 did not compile with MSVC (a Linux-only header).

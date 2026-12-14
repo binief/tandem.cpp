@@ -788,6 +788,7 @@ llama_context::llama_context(
             }
         }
         size_t flex_req = 0, flex_extra = 0;   // flex_extra: the staging buffers, lent only when the experts are resident
+        size_t prompt_reserve = 0;              // kept free for prompt temporaries where slot lending is not possible (below)
         if (cparams.moe_cache_size == SIZE_MAX) {
             // auto: the compute buffers of the worst-case graphs first (without the cache: its graph differs only by views and
             // the hybrid's small host tensors), then what is left of the devices' memory, minus the margin
@@ -881,6 +882,32 @@ llama_context::llama_context(
                         LLAMA_LOG_INFO("%s: MoE cache slot lending: compute buffers %zu MiB at ubatch %u, %zu MiB at %u: %zu MiB of the cache lent to prompt batches\n",
                             __func__, big >> 20, cparams.n_ubatch, small >> 20, small_ub, flex_req >> 20);
                     }
+                } else if (n_gpu == 1 && cparams.n_ubatch > small_ub && !model.no_alloc()) {
+                    // no slot lending (no VMM: ROCm's default build): the full ubatch's compute buffers stay reserved, but the batch's
+                    // temporaries (the backend's memory pool) and, on ROCm, the runtime's own memory on the first long prompt (kernel
+                    // scratch, library workspaces) are not counted, and the auto cache left too little: Qwen4-35B, RX 7900 XTX 24 GB,
+                    // 16k prompt ran out of memory with 1.3 GB free (needs ~1.4 GB, 2026-12-15). Kept free as the lending's
+                    // headroom: half the difference to 512-token ubatches, at least 512 MiB, + 256 MiB for the runtime.
+                    // LLAMA_MOE_PROMPT_RESERVE_MIB sets it
+                    reserve_ub = small_ub;
+                    sched_need_reserve = true;
+                    sched_reserve();
+                    size_t small = 0;
+                    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+                        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            small += backend_buf_exp_size[i];
+                        }
+                    }
+                    reserve_ub = 0;
+                    sched_need_reserve = true;
+                    sched_reserve();
+                    const char * pr = getenv("LLAMA_MOE_PROMPT_RESERVE_MIB");
+                    prompt_reserve = pr ? (size_t) std::max(0, atoi(pr)) << 20 :
+                        std::max<size_t>(big > small ? (big - small)/2 : 0, (size_t) 512 << 20) + ((size_t) 256 << 20);
+                    LLAMA_LOG_INFO("%s: MoE cache auto size: no slot lending on this device: compute buffers %zu MiB at ubatch %u, %zu MiB at %u: "
+                        "%zu MiB kept free for prompt temporaries (LLAMA_MOE_PROMPT_RESERVE_MIB)\n",
+                        __func__, big >> 20, cparams.n_ubatch, small >> 20, small_ub, prompt_reserve >> 20);
                 }
             }
             // LLAMA_GRAPH_POOL: each pooled scheduler has its own compute buffers for small batches (up to 8 tokens), and with a
@@ -944,7 +971,7 @@ llama_context::llama_context(
             // ~630 MiB for Qwen3.8) and its scratch are allocated at the first evaluation, after the cache took the free memory
             // (512 MiB ran out with MTP: alloc failure in decode, 2026-12-04)
             static const bool hc_basalt = getenv("LLAMA_HC_BASALT") != nullptr && atoi(getenv("LLAMA_HC_BASALT")) != 0;
-            const size_t margin = cparams.moe_cache_margin + (hc_basalt ? ((size_t) 896 << 20) : 0);
+            const size_t margin = cparams.moe_cache_margin + (hc_basalt ? ((size_t) 896 << 20) : 0) + prompt_reserve;
             size_t free_sum = 0;
             size_t avail_sum = 0;
             for (size_t i = 0; i < gpus.size(); ++i) {
