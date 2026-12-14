@@ -14,7 +14,11 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#ifdef _MSC_VER
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 #include <thread>
 
 static const size_t kiB = 1024;

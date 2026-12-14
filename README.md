@@ -7,7 +7,7 @@ Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, gpt-oss-120b, GLM-4.5-Ai
 of weights.
 
 It is an independent project, not affiliated with ggml-org. Based on llama.cpp `0a069810e` (2026-12-05); llama.cpp's own README is
-[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.7.0** (2026-12-14). Changes: [CHANGELOG.md](CHANGELOG.md).
+[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.7.1** (2026-12-15). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Speed and quality at a glance
 

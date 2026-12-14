@@ -2914,6 +2914,8 @@ static __device__ __forceinline__ void moe_gpu_pause(const uint32_t ns) {
 #if defined(GGML_USE_HIP)
     GGML_UNUSED(ns);
     __builtin_amdgcn_s_sleep(2);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    GGML_UNUSED(ns); // __nanosleep needs Volta+; Pascal spins
 #else
     __nanosleep(ns);
 #endif

@@ -3,6 +3,14 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.7.1 (2026-12-15)
+
+- **Fix: builds on Windows again.** v0.7.0 did not compile with MSVC (a Linux-only header).
+- **Fix: builds for GTX 10-series (Pascal) cards.** v0.7.0 used a GPU instruction that needs an RTX 20-series or newer.
+  Pascal needs CUDA 12.x (CUDA 13 dropped it). Tested on a GTX 1060 6 GB + 32 GB, Windows: Qwen4-35B UD-Q4_K_XL with the
+  MTP head, 25.1 tok/s.
+- No other changes; speed on other cards is the same as v0.7.0.
+
 ## v0.7.0 (2026-12-14)
 
 - **Faster decode when part of the model runs on the CPU.** The GPU now keeps the experts that are used most often, not the
