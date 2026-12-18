@@ -1,4 +1,12 @@
+#include <atomic>
+#include <cstring>
+#include <fstream>
+#include <unordered_map>
 #include <unordered_set>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <thread>
 #include <deque>
 #include <condition_variable>
@@ -1529,6 +1537,155 @@ void llama_ple_prefetch(const struct llama_model * model, const llama_token * wi
     st.cv.notify_one();
 }
 
+// Direct table reads (Linux): prompt ubatches (>= LLAMA_PLE_DIRECT_MIN tokens, default 1024) read their n-gram table rows
+// straight from the file (O_DIRECT, 32 reader threads) into a staging input that the gather reads, instead of faulting them in
+// through the page cache. Helps when RAM is too small to keep the table's rows in use cached: 16 GB card + 16 GB RAM, Qwen4-35B,
+// the table's pages pushed the rest of the working set out, 16k first token mean 12.4 -> 8.7 s. Slower when RAM is enough
+// (32 GB: 3.4 -> 4.2 s), so it is on only when little RAM is left (see qwen4exp_ple_direct_get). Exact: identical greedy
+// answers either way. Decode keeps the mmap. LLAMA_PLE_DIRECT: unset = auto, 0 = off, 1 = on, N > 1 = on with N readers.
+struct qwen4exp_ple_direct {
+    bool ok = false;
+    int fd = -1, n_thr = 32;
+    uint64_t base = 0;     // file offset of row 0
+    size_t nb1 = 0, rb = 0;
+};
+static int qwen4exp_ple_direct_min() {
+    static const int m = getenv("LLAMA_PLE_DIRECT_MIN") ? std::max(1, atoi(getenv("LLAMA_PLE_DIRECT_MIN"))) : 1024;   // 64: +30 ms on short prompts (2026-12-15)
+    return m;
+}
+static bool qwen4exp_ple_direct_on() {
+#if defined(__linux__)
+    static const bool on = getenv("LLAMA_PLE_DIRECT") == nullptr || strcmp(getenv("LLAMA_PLE_DIRECT"), "0") != 0;
+    return on;
+#else
+    return false;
+#endif
+}
+[[maybe_unused]] static bool qwen4exp_ple_direct_forced() {   // set and not 0
+    static const bool f = getenv("LLAMA_PLE_DIRECT") != nullptr && strcmp(getenv("LLAMA_PLE_DIRECT"), "0") != 0;
+    return f;
+}
+#if defined(__linux__)
+// RAM this process may use: physical RAM, or the cgroup v2 limit if lower
+static double qwen4exp_ram_limit_gib() {
+    double ram = (double) sysconf(_SC_PHYS_PAGES) * (double) sysconf(_SC_PAGE_SIZE) / (1024.0*1024.0*1024.0);
+    std::ifstream cg("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cg, line)) {
+        if (line.rfind("0::", 0) == 0) {
+            std::ifstream mx("/sys/fs/cgroup" + line.substr(3) + "/memory.max");
+            std::string m;
+            if (mx >> m && m != "max") {
+                ram = std::min(ram, atof(m.c_str()) / (1024.0*1024.0*1024.0));
+            }
+        }
+    }
+    return ram;
+}
+#endif
+static qwen4exp_ple_direct & qwen4exp_ple_direct_get(const ggml_tensor * ple, size_t model_bytes) {
+    // set up per table: the memory-fit probe builds a model without data first (no file mapping, logs silenced), which must
+    // not latch the reader off for the real model
+    static qwen4exp_ple_direct st;
+    static const void * st_for = nullptr;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (ple->data == nullptr) {
+        static qwen4exp_ple_direct off;
+        return off;
+    }
+    if (st_for != ple->data) {
+        st_for = ple->data;
+#if defined(__linux__)
+        if (st.fd >= 0) close(st.fd);
+        st = qwen4exp_ple_direct();
+        const int n = getenv("LLAMA_PLE_DIRECT") ? atoi(getenv("LLAMA_PLE_DIRECT")) : 0;
+        st.n_thr = n > 1 ? n : 32;
+        // auto: on when the RAM left beside the rest of the model is small, so the table's rows in use do not stay in the page
+        // cache. Qwen4-35B (33.8 GiB file, 10.7 GiB table), 16 GB card: 16 GB of RAM (-7.3 GiB left) direct reads 16k first
+        // token mean 12.4 -> 8.7 s; 32 GB (+8.4 GiB left) the page cache keeps the rows, direct reads 3.4 -> 4.2 s (2026-12-15).
+        // Sizes, not free memory: the table is set up while the context is created, before the expert arena is pinned.
+        // LLAMA_PLE_DIRECT_AUTO_GIB (default 4) sets the line
+        if (!qwen4exp_ple_direct_forced()) {
+            const char * ag = getenv("LLAMA_PLE_DIRECT_AUTO_GIB");
+            const double line_gib = ag ? atof(ag) : 4.0;
+            const double gib  = 1024.0*1024.0*1024.0;
+            const double left = qwen4exp_ram_limit_gib() - ((double) model_bytes - (double) ggml_nbytes(ple)) / gib;
+            LLAMA_LOG_INFO("%s: LLAMA_PLE_DIRECT auto: %.1f GiB of RAM beside the model without its %.1f GiB table, %s %.1f GiB: %s\n",
+                __func__, left, ggml_nbytes(ple) / gib, left < line_gib ? "below" : "not below", line_gib,
+                left < line_gib ? "direct table reads for long prompts" : "page cache (off)");
+            if (left >= line_gib) {
+                return st;   // ok = false: the old path
+            }
+        }
+        st.nb1 = ple->nb[1];
+        st.rb  = ggml_row_size(ple->type, ple->ne[0]);
+        const uintptr_t p = (uintptr_t) ple->data;
+        std::ifstream f("/proc/self/maps");
+        std::string line;
+        while (std::getline(f, line)) {
+            uintptr_t a = 0, b = 0; unsigned long long off = 0; char perms[8] = {}, dev[16] = {}; unsigned long ino = 0; int pos = 0;
+            if (sscanf(line.c_str(), "%lx-%lx %7s %llx %15s %lu %n", &a, &b, perms, &off, dev, &ino, &pos) < 6 || pos <= 0) {
+                continue;
+            }
+            if (p >= a && p < b) {
+                std::string path = line.substr(pos);
+                path.erase(0, path.find_first_not_of(' '));
+                st.fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+                st.base = off + (p - a);
+                st.ok = st.fd >= 0;
+                LLAMA_LOG_INFO("%s: LLAMA_PLE_DIRECT: %s, %d readers, prompt ubatches >= %d tokens read table rows from %s\n", __func__,
+                    st.ok ? "on" : "off (cannot open with O_DIRECT)", st.n_thr, qwen4exp_ple_direct_min(), path.c_str());
+                break;
+            }
+        }
+        if (st.fd < 0 && !st.ok) {
+            LLAMA_LOG_INFO("%s: LLAMA_PLE_DIRECT: off (the table is not file-mapped)\n", __func__);
+        }
+#endif
+    }
+    return st;
+}
+// read rows idx[0..n) into dst (n * rb bytes); same rows are read once
+static void qwen4exp_ple_direct_read(const qwen4exp_ple_direct & st, const int32_t * idx, size_t n, uint8_t * dst) {
+#if defined(__linux__)
+    std::vector<size_t> first(n);
+    {
+        std::unordered_map<int32_t, size_t> seen;
+        seen.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            first[i] = seen.emplace(idx[i], i).first->second;
+        }
+    }
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        uint8_t * buf = (uint8_t *) aligned_alloc(4096, 8192);
+        while (true) {
+            const size_t c0 = next.fetch_add(256);
+            if (c0 >= n) break;
+            for (size_t i = c0; i < std::min(n, c0 + 256); ++i) {
+                if (first[i] != i) continue;
+                const uint64_t off = st.base + (uint64_t) idx[i] * st.nb1;
+                const uint64_t a0 = off & ~(uint64_t) 4095, a1 = (off + st.rb + 4095) & ~(uint64_t) 4095;
+                ssize_t got = pread(st.fd, buf, (size_t) (a1 - a0), (off_t) a0);
+                GGML_ASSERT(got >= (ssize_t) (off - a0 + st.rb) && "LLAMA_PLE_DIRECT: short read");
+                memcpy(dst + i * st.rb, buf + (off - a0), st.rb);
+            }
+        }
+        free(buf);
+    };
+    std::vector<std::thread> th;
+    for (int k = 1; k < st.n_thr; ++k) th.emplace_back(work);
+    work();
+    for (auto & t : th) t.join();
+    for (size_t i = 0; i < n; ++i) {
+        if (first[i] != i) memcpy(dst + i * st.rb, dst + first[i] * st.rb, st.rb);
+    }
+#else
+    GGML_UNUSED(st); GGML_UNUSED(idx); GGML_UNUSED(n); GGML_UNUSED(dst);
+#endif
+}
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
@@ -1539,10 +1696,15 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        // as build_inp_ple's condition (auto mode: the table setup decides, ok = false when off)
+        const bool direct = !model.ple_host_mapped && qwen4exp_ple_direct_on() && (int) params.ubatch.n_tokens >= qwen4exp_ple_direct_min() &&
+            qwen4exp_ple_direct_get(model.per_layer_tok_embd, model.size()).ok;
+        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens && (data != nullptr) == direct;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * data = nullptr;   // LLAMA_PLE_DIRECT: the rows read from the file [ple row, ple_n_heads * n_tokens]; rows = 0..n-1
+    std::vector<uint8_t> staging;
 
     const llama_model & model;
 
@@ -1604,7 +1766,19 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
     (void) per_gram;
 
-    {
+    if (data != nullptr) {
+        const auto & st = qwen4exp_ple_direct_get(model.per_layer_tok_embd, model.size());
+        GGML_ASSERT(st.ok);
+        const int64_t t0 = ggml_time_us();
+        staging.resize(idx.size() * st.rb);
+        qwen4exp_ple_direct_read(st, idx.data(), idx.size(), staging.data());
+        ggml_backend_tensor_set(data, staging.data(), 0, staging.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int32_t) i;
+        static const bool log = getenv("LLAMA_PLE_DIRECT_LOG") != nullptr;
+        if (log) {
+            LLAMA_LOG_INFO("%s: PLE direct: %zu rows, %.1f ms\n", __func__, idx.size(), (ggml_time_us() - t0) / 1000.0);
+        }
+    } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
@@ -1672,11 +1846,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * direct = nullptr;
+    if (!model.ple_host_mapped && qwen4exp_ple_direct_on() && n_tokens >= qwen4exp_ple_direct_min() &&
+            qwen4exp_ple_direct_get(model.per_layer_tok_embd, model.size()).ok) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        direct = ggml_new_tensor_2d(ctx0, ple->type, ple->ne[0], n_heads * n_tokens);
+        ggml_set_input(direct);
+        ggml_set_name(direct, "ple_direct_rows");
+        ple_inp->data = direct;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
     ggml_tensor * emb = nullptr;
-    if (model.ple_host_mapped && ggml_backend_sched_get_n_backends(sched) > 1) {
+    if (direct) {
+        emb = ggml_get_rows(ctx0, direct, rows);
+    } else if (model.ple_host_mapped && ggml_backend_sched_get_n_backends(sched) > 1) {
         // LLAMA_PLE_GPU: the GPU gathers the rows from the registered host table (see load_tensors_ple_gpu)
         emb = ggml_get_rows_host(ctx0, model.per_layer_tok_embd, rows);
         ggml_backend_sched_set_tensor_backend(sched, emb, ggml_backend_sched_get_backend(sched, 0));

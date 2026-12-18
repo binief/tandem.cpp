@@ -7,7 +7,7 @@ Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash, gpt-oss-120b, GLM-4.5-Ai
 of weights.
 
 It is an independent project, not affiliated with ggml-org. Based on llama.cpp `0a069810e` (2026-12-05); llama.cpp's own README is
-[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.7.2** (2026-12-15). Changes: [CHANGELOG.md](CHANGELOG.md).
+[docs/llama.cpp-README.md](docs/llama.cpp-README.md). Version **v0.7.3** (2026-12-18). Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Speed and quality at a glance
 
@@ -77,7 +77,7 @@ Full list and earlier releases: [CHANGELOG.md](CHANGELOG.md).
 ```
 git clone https://github.com/ewhacc/tandem.cpp && cd tandem.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j --target llama-server
+cmake --build build -j --target llama-server tandem-server
 ```
 
 Tested with CUDA 13.0–13.4 on Ubuntu 22.04 and 24.04, sm_89 (RTX 4090, RTX 6000 Ada) and sm_120 (RTX PRO 6000 Blackwell).
@@ -91,31 +91,37 @@ tandem.cpp builds with HIP. We use the same code as on CUDA; kernel work is done
 ```
 git clone https://github.com/ewhacc/tandem.cpp && cd tandem.cpp
 cmake -B build -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j --target llama-server
+cmake --build build -j --target llama-server tandem-server
 ```
 
 Set `GPU_TARGETS` to your card (gfx1100 = RX 7900 series). `-DGGML_HIP_GRAPHS=ON` matters: without graphs every layer's kernels are
-launched one by one. For `-ot`, use the ROCm device name, `ROCm0`, where the examples say `CUDA0`. `tandem-run.py` supports NVIDIA only.
+launched one by one. `tandem-run.py` supports NVIDIA only; on AMD run `tandem-server` (it names the GPU itself).
 
 AMD numbers (one RX 7900 XTX) are in [docs/results.md](docs/results.md#amd-rocm-2026-11-15).
 
 ## Quick start
 
 ```
-# build llama-server first (see Build above)
-python3 tandem-run.py --model qwen3.8          # or: qwen4-35b, gpt-oss-120b, or --model /path/to/any-moe.gguf
+# build first (see Build above)
+python3 tandem-run.py --model qwen4-35b          # or: qwen3.8, gpt-oss-120b, or --model /path/to/any-moe.gguf
+build/bin/tandem-server -m model.gguf -md draft.gguf   # any GPU, AMD too; -md if you have an MTP head or EAGLE3 draft
 ```
 
-`tandem-run.py` is one file (Python 3 standard library; Linux + NVIDIA only). It looks at your machine, picks the flags from the
-[tuning guide](docs/tuning.md#how-it-works-and-the-flags) for it, prints each flag with a one-line reason and the exact command, then runs `llama-server` in the
-foreground. When it prints `URL: http://127.0.0.1:8080/` the OpenAI-compatible API is ready at `/v1`.
+- **`tandem-run.py`** (Linux + NVIDIA, one file, Python 3 standard library) downloads the built-in models with their MTP head /
+  EAGLE3 draft (it shows the `hf download` commands and sizes and asks first; `--yes` accepts, files go to `--models-dir`,
+  default `~/tandem-models`), measures the best draft count on the first start, then runs `tandem-server` (below), which picks
+  the rest of the flags and prints each with a one-line reason. It finds the server on your `PATH`, in `$TANDEM_SERVER`, or at
+  `--server-bin`.
+- **`tandem-server`** is llama-server with tandem.cpp's defaults. It reads the model file and your GPU, RAM and cores, and adds
+  the flags: the expert cache when the model does not fit in VRAM, the MTP head or EAGLE3 draft and how
+  many tokens to draft, a 16k context, one slot. It takes every llama-server flag, and a flag you give replaces its default.
+  `--tandem-plan` prints what it would add and why, with the same command for `llama-server`, and exits. Same speed as
+  the launcher's flags on Qwen4-35B (RTX 5070 Ti, RX 7900 XTX), Qwen3.8 and gpt-oss-120b (RTX 5090).
+- **`llama-server`** has all of tandem.cpp's code but llama.cpp's defaults: you choose every flag.
 
-It finds `llama-server` on your `PATH`, in `$TANDEM_SERVER`, or at `--server-bin`. `qwen3.8`, `qwen4-35b` and `gpt-oss-120b` are
-built in with their MTP head / EAGLE3 draft: if the files are missing it shows the `hf download` commands and sizes and asks before
-downloading (`--yes` accepts; files go to `--models-dir`, default `~/tandem-models`). Any other GGUF gets the generic MoE rules
-and the plan says so. If the model fits in VRAM the launcher leaves the expert cache out, because plain llama.cpp is faster there.
-
-What the launcher's plan and notes mean, `--dry-run`, calibration and other options: [docs/tuning.md](docs/tuning.md#the-launcher-tandem-runpy-in-detail).
+Both serve the OpenAI-compatible API at `http://127.0.0.1:8080/v1`. If the model fits in VRAM, both leave the expert cache out,
+because plain llama.cpp is faster there. The launcher's plan, `--dry-run`, calibration, and every flag:
+[docs/tuning.md](docs/tuning.md).
 
 ## Long prompts with little RAM
 
@@ -152,45 +158,51 @@ original weights), wikitext-2, 32 × 512 tokens; speed on the RTX 5070 Ti + 64 G
 | unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 36.2 GB | **0.042** | 92.1% | 219 tok/s | the pick: most of Q5/Q6's quality |
 | unsloth [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 32.0 GB | 0.063 | 90.4% | **241 tok/s** | fastest |
 
-`python3 tandem-run.py --model qwen4-35b` (or `qwen4-35b-iq4xs`) downloads and runs either with its head.
+`python3 tandem-run.py --model qwen4-35b` (or `qwen4-35b-iq4xs`) downloads and runs either with its head. By hand:
 
-Qwen3.8-Flash-Next with its MTP head (the head as a separate GGUF). Download the model (IQ3_S, 78 GiB, two files) and the head (Q4_K):
+```
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-Q4_K_XL/*' --local-dir models
+hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir models
+tandem-server -m models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -md models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+
+Recent Qwen4 GGUFs also contain an MTP layer of their own; the separate head drafts faster in tandem.cpp, so the launcher
+still fetches it (`--draft gguf` uses the built-in layer).
+
+On a card under 6 GB both leave the MTP head out unless you ask for it. On 4 GB it does not pay: unsloth's Q8_0 head runs out
+of memory, and a smaller Q4_0 head ran at 48.2 tok/s against 52.7 without it (its VRAM does more as expert cache). On a card
+with a little more room, try `-md` with tandem-server (it then keeps the head's experts in RAM) or `--draft` with the launcher.
+
+Qwen3.8-Flash-Next (IQ3_S, 78 GiB, two files) with its MTP head (Q4_K, a separate GGUF):
 
 ```
 hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include 'IQ3_S/*' --local-dir models
 hf download ewhacc/qwen38-mtp-outq4_K-expsq4_K --include '*.gguf' --local-dir models
+tandem-server -m models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf -md models/qwen38-mtp-outq4_K-expsq4_K.gguf
 ```
 
-then run:
+The head ([ewhacc/qwen38-mtp-outq4_K-expsq4_K](https://huggingface.co/ewhacc/qwen38-mtp-outq4_K-expsq4_K), Qwen Community
+License 1.0) was made with `convert_hf_to_gguf.py --mtp` on the original checkpoint, with its output and expert tensors at Q4_K:
+1.8 instead of 3.6 GiB of VRAM at the same acceptance ([how](docs/tuning.md#the-same-with-llama-server)).
+
+gpt-oss-120b (59 GiB) with its EAGLE3 draft:
 
 ```
-LLAMA_MTP_DRAFT_VOCAB=100000 llama-server -m models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
-  -ngl 99 -cmoe --moe-cache-mib auto -lm none -np 1 -c 16384 \
-  --spec-type draft-mtp -md models/qwen38-mtp-outq4_K-expsq4_K.gguf --spec-draft-n-max 3 --spec-draft-sampling probabilistic \
-  -bs -ot '^token_embd\.weight=CUDA0'
+hf download ggml-org/gpt-oss-120b-GGUF gpt-oss-120b-MXFP4.gguf eagle3-gpt-oss-120b-Q8_0.gguf --local-dir models
+tandem-server -m models/gpt-oss-120b-MXFP4.gguf -md models/eagle3-gpt-oss-120b-Q8_0.gguf
 ```
 
-- The head ([ewhacc/qwen38-mtp-outq4_K-expsq4_K](https://huggingface.co/ewhacc/qwen38-mtp-outq4_K-expsq4_K), Qwen Community License 1.0) was made with `convert_hf_to_gguf.py --mtp` on the original checkpoint (Q8_0), then its output and expert tensors to Q4_K: `llama-quantize --allow-requantize --tensor-type output=q4_K --tensor-type _exps=q4_K qwen38-mtp-q8_0.gguf qwen38-mtp.gguf Q8_0`. That takes it from 3.6 to 1.8 GiB of VRAM with the same acceptance; the freed memory goes to the expert cache.
-- `--spec-draft-n-max 3` is best on 16–24 GB cards and 6–10 core CPUs; 4 on 32 GB and larger cards.
-- `--spec-draft-sampling probabilistic` keeps sampled output exact (rejection sampling) and acceptance high at the model's default temperature.
+EAGLE3 helps on 10+ core CPUs and slows things down on a 6-core one; tandem-server leaves it out below 10 cores unless you
+give `-md`.
 
-gpt-oss-120b with its EAGLE3 draft (`ggml-org/gpt-oss-120b-GGUF`):
-
-```
-llama-server -m gpt-oss-120b-MXFP4.gguf -ngl 99 -cmoe --moe-cache-mib auto -lm none -np 1 -c 16384 \
-  --spec-type draft-eagle3 -md eagle3-gpt-oss-120b-Q8_0.gguf --spec-draft-n-max 4
-```
-
-EAGLE3 helps on 10+ core CPUs and slows things down on a 6-core one (see the consumer PC table).
-
-More flags, how the cache works, and every default: [docs/tuning.md](docs/tuning.md).
+The full llama-server commands these stand for, and every flag: [docs/tuning.md](docs/tuning.md).
 
 ## Limits
 
-- Greedy output is not repeatable run to run with an expert cache: which experts are cached, and which misses the CPU computes, depends on timing, and the CPU and GPU round differently. Accuracy is unchanged. A fixed share (e.g. `LLAMA_MOE_CPU=0.2`) makes it repeatable.
+- Greedy output is not repeatable run to run with an expert cache: which experts are cached, and which misses the CPU computes, depends on timing, and the CPU and GPU round differently. Accuracy is unchanged. Fixed shares for decode and prompts (e.g. `LLAMA_MOE_CPU=0.2 LLAMA_MOE_PREFILL_CPU=0`) make it repeatable.
 - Built for one user at a time. Concurrent requests work (tested at 2 and 4, accuracy unchanged) but gain less, and with a small cache several requests together can be slower in total than one.
 - Multi-GPU: only `-sm layer` (the default) works with the cache; checked for correctness on 2 GPUs, not tuned for speed.
-- Layer streaming for long prompts needs one GPU, CUDA's virtual memory management, and every expert outside VRAM in pinned RAM; with CUDA older than 12.8 its copies go one by one, which is slower (it still works).
+- Layer streaming for long prompts needs one GPU, CUDA's virtual memory management, and every expert outside VRAM in pinned RAM; with CUDA older than 13 its copies go one by one, which is slower (it still works).
 - Linux first: Windows builds and runs (one laptop tested), but `tandem-run.py` and the fast SSD read path for models much
   larger than RAM are Linux only so far (on Windows those misses go through the OS page cache). Tuned and tested on NVIDIA (CUDA). AMD (ROCm) works and gets the shared kernel work, but it has had less tuning and was tested on one RX 7900 XTX ([build](#amd-gpus-rocm)); it does not borrow cache VRAM for prompts (no VMM in ROCm builds), so its cache is a little smaller.
 - Qwen3.8 GGUFs converted with a current llama.cpp may be a little slower than the ISTA files we measured (one fusion does not apply to their layout).

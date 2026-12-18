@@ -1889,6 +1889,20 @@ struct llama_context_params common_context_params_to_llama(const common_params &
                     if (name && strcasecmp(name, te) == 0) { mtp_dt = (ggml_type) ti; break; }
                 }
             }
+            // its KV cache, which grows with -c: per token the rows of each attention layer's K and V projections (an MTP head:
+            // one layer, 320 MiB for Qwen4-35B at -c 163840, past the flat allowance below: out of memory after a long prompt, issue #11)
+            size_t kv_tok = 0;
+            for (ggml_tensor * t = meta ? ggml_get_first_tensor(meta) : nullptr; t != nullptr; t = ggml_get_next_tensor(meta, t)) {
+                static const std::regex re_k("^blk\\.[0-9]+\\.attn_k\\.weight$"), re_v("^blk\\.[0-9]+\\.attn_v\\.weight$");
+                if (std::regex_search(ggml_get_name(t), re_k)) {
+                    kv_tok += ggml_row_size(dft.cache_type_k, t->ne[1]);
+                } else if (std::regex_search(ggml_get_name(t), re_v)) {
+                    kv_tok += ggml_row_size(dft.cache_type_v, t->ne[1]);
+                }
+            }
+            if (kv_tok > 0 && params.n_ctx > 0) {
+                sz += kv_tok*(size_t) params.n_ctx;
+            }
             for (ggml_tensor * t = meta ? ggml_get_first_tensor(meta) : nullptr; t != nullptr; t = ggml_get_next_tensor(meta, t)) {
                 const llama_model_tensor_buft_override * hit = nullptr;
                 for (const auto & o : dft.tensor_buft_overrides) {
@@ -1914,9 +1928,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
                 ggml_free(meta);
             }
         }
-        // LLAMA_MOE_DRAFT_EXTRA_MIB: that allowance (default 512)
+        // LLAMA_MOE_DRAFT_EXTRA_MIB: that allowance (default 512; 1024 for an EAGLE3 draft, which also keeps the target's
+        // hidden states and a full-vocabulary output layer: gpt-oss-120b on a 32 GB card ran out of memory on the first
+        // request with 512, 1024 ran clean (2026-12-16); the memory fit cannot measure an EAGLE3 draft)
         const char * dx = getenv("LLAMA_MOE_DRAFT_EXTRA_MIB");
-        cparams.moe_cache_margin += sz + (size_t) (dx ? std::max(0, atoi(dx)) : 512)*1024*1024;
+        const bool eagle3 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
+        cparams.moe_cache_margin += sz + (size_t) (dx ? std::max(0, atoi(dx)) : eagle3 ? 1024 : 512)*1024*1024;
         cparams.moe_cache_margin_draft = cparams.moe_cache_margin - common_moe_cache_margin(params.moe_cache_margin);
         if (dft.p_min > 0.0f) {
             // drafts cut short by p_min give verify batches of every size up to n_max+1, and each size keeps its own CUDA
@@ -1926,6 +1944,15 @@ struct llama_context_params common_context_params_to_llama(const common_params &
             cparams.moe_cache_margin += (size_t) std::max(dft.n_max, 0)*(pm ? (size_t) atoi(pm) : 160)*1024*1024;
             cparams.moe_cache_margin_draft = cparams.moe_cache_margin - common_moe_cache_margin(params.moe_cache_margin);
         }
+    } else if (params.moe_cache_size == SIZE_MAX && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                   COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+        // drafting with the model's own MTP layer (draft-mtp without -md): its weights load with the model and are counted,
+        // but the draft context made after this one (its KV cache and graphs) is not: same allowance as for a separate head
+        // (LLAMA_MOE_DRAFT_EXTRA_MIB, default 512). Without it the first request ran out of memory (Qwen4-35B UD-Q4_K_XL,
+        // 16 GB card, 2026-12-18)
+        const char * dx = getenv("LLAMA_MOE_DRAFT_EXTRA_MIB");
+        cparams.moe_cache_margin += (size_t) (dx ? std::max(0, atoi(dx)) : 512)*1024*1024;
+        cparams.moe_cache_margin_draft = cparams.moe_cache_margin - common_moe_cache_margin(params.moe_cache_margin);
     }
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 

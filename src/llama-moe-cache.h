@@ -94,7 +94,7 @@ public:
     // dev_budget: with the default split (no tensor split), the split weights by device instead of their free memory
     // flex_size: of size, the bytes of slots (single GPU, see flex_release) that a prompt's larger compute buffers borrow
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
-        const std::map<ggml_backend_dev_t, size_t> & dev_budget = {}, size_t flex_size = 0, size_t flex_extra = 0);
+        const std::map<ggml_backend_dev_t, size_t> & dev_budget = {}, size_t flex_size = 0, size_t flex_extra = 0, size_t flex_need = 0);
     ~llama_moe_cache();
 
     // slot lending (LLAMA_MOE_FLEX, single GPU with VMM): the banks live in a VMM buffer and the largest group lends the physical

@@ -1,0 +1,146 @@
+# Windows CUDA zips of tandem-server and llama-server, built on GitHub's Windows runners (no GPU: tested on our own machines
+# before a release is published).
+#
+# Run it from the Actions tab ("Run workflow"): it builds the chosen branch. With "release_tag" set to an existing release
+# (normally a draft), the zips are attached to it; without it they stay as downloadable artifacts of the run.
+#
+#   tandem-<tag>-win-cuda-13-x64.zip   RTX 20 series (Turing) and newer, CUDA 13.5 (NVIDIA driver 580 or newer)
+#   tandem-<tag>-win-cuda-12-x64.zip   GTX 10 series (Pascal) and newer, CUDA 12.9 (driver 570 or newer); one zip for mixed cards
+#   cudart-...-win-cuda-<n>-x64.zip    NVIDIA's runtime DLLs (cudart, cublas, cublasLt): unpack next to the exe
+#
+# Adapted from llama.cpp's .github/workflows/release.yml (windows-cuda job, MIT).
+
+name: Windows CUDA build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Attach the zips to this existing (draft) release, e.g. v0.8.0; empty = artifacts only"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  windows-cuda:
+    name: windows-cuda-${{ matrix.label }}
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: '13'
+            cuda: '13.5'
+            archs: '75-real;80-real;86-real;89-real;90-real;120-real;120-virtual'
+          - label: '12'
+            cuda: '12.9'
+            archs: '61-real;70-real;75-real;80-real;86-real;89-real;90-real;120-real;120-virtual'
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 13.5
+        if: ${{ matrix.cuda == '13.5' }}
+        shell: pwsh
+        run: |
+          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
+          mkdir -p $root
+          choco install unzip -y
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $parts = @(
+            "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive",
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.5.37-archive",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-13.10.0.20-archive",
+            "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-13.5.25-archive",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-13.5.25-archive",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-13.5.25-archive",
+            "cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.5.37-archive"
+          )
+          foreach ($p in $parts) { curl.exe -sSfLO "$base/$p.zip" }
+          unzip -q '*.zip' -d $root
+          foreach ($p in $parts) { $d = Split-Path $p -Leaf; xcopy "$root\$d\*" $root /E /I /H /Y | Out-Null }
+          echo "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install CUDA Toolkit 12.9
+        if: ${{ matrix.cuda == '12.9' }}
+        shell: pwsh
+        run: |
+          $root = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+          mkdir -p $root
+          choco install unzip -y
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $parts = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.9.86-archive",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.9.79-archive",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.9.79-archive",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.9.79-archive",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.9.79-archive"
+          )
+          foreach ($p in $parts) { curl.exe -sSfLO "$base/$p.zip" }
+          unzip -q '*.zip' -d $root
+          foreach ($p in $parts) { $d = Split-Path $p -Leaf; xcopy "$root\$d\*" $root /E /I /H /Y | Out-Null }
+          echo "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          if errorlevel 1 exit /b 1
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%
+          cmake --build build -j %NINJA_JOBS% --target llama-server tandem-server
+
+      - name: Pack
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if ($tag -eq "") { $tag = (git rev-parse --short HEAD) }
+          $name = "tandem-$tag-win-cuda-${{ matrix.label }}-x64"
+          mkdir $name
+          Copy-Item build\bin\llama-server.exe, build\bin\tandem-server.exe $name
+          Copy-Item build\bin\*.dll $name
+          Copy-Item LICENSE $name
+          7z a "$name.zip" ".\$name\*"
+          $rt = "cudart-tandem-$tag-win-cuda-${{ matrix.label }}-x64"
+          mkdir $rt
+          robocopy "$env:CUDA_PATH\bin" $rt cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "$env:CUDA_PATH\bin\x64" $rt cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          7z a "$rt.zip" ".\$rt\*"
+          echo "ZIPS=$name.zip $rt.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          exit 0
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-cuda-${{ matrix.label }}
+          path: |
+            tandem-*-win-cuda-${{ matrix.label }}-x64.zip
+            cudart-tandem-*-win-cuda-${{ matrix.label }}-x64.zip
+
+      - name: Attach to the release
+        if: ${{ inputs.release_tag != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.release_tag }}" $ZIPS --clobber

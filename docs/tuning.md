@@ -3,6 +3,57 @@
 For people who want to know what the flags do and which knobs exist. To just run a model, the [README](../README.md)'s
 quick start and model commands are enough: the defaults below are what we measured to be best on the PCs we have.
 
+## What tandem-server adds
+
+`tandem-server` reads the model file's header and the machine, adds flags you did not give, prints them with a reason each, and
+then runs llama-server's code unchanged. `tandem-server --tandem-plan -m model.gguf [-md draft.gguf]` prints the plan and the
+equivalent llama-server command without starting anything. `TANDEM_NO_DEFAULTS=1` adds nothing (then it is llama-server).
+
+| Flag | When |
+|---|---|
+| `-ngl 99` | always |
+| `-c 16384` | always (Qwen4-35B on a card under 6 GB: `-c 8192 -ub 256`) |
+| `-cmoe --moe-cache-mib auto` | the model does not fit in VRAM, and you gave none of `-cmoe`, `-ncmoe`, `-ot`, `--moe-cache-mib` |
+| `-np 1` | always |
+| `-lm none` | RAM ≥ model + 12 GiB |
+| `--cache-ram 0` | RAM < model + 8 GiB |
+| `--spec-type draft-mtp`, `--spec-draft-sampling probabilistic`, `-bs`, `-ot '^token_embd\.weight=<GPU>'`, `LLAMA_MTP_DRAFT_VOCAB=100000` | the draft is an MTP head for this model (same architecture, no layers of its own) |
+| `--spec-draft-n-max 3` or `4` | 4 with a card over 24 GB and more than 10 cores, else 3 (Qwen4-35B: always 3) |
+| `LLAMA_MOE_DRAFT_CUT=auto`, `LLAMA_MOE_VRAM_FREQ=auto` | Qwen4-35B with its MTP head |
+| no MTP head, unless you give `-md` (then `-otd _exps=CPU`, `LLAMA_MTP_DRAFT_VOCAB=32000`) | Qwen4-35B on a card under 6 GB |
+| `--spec-type draft-eagle3` | the draft is an EAGLE3 draft for this model, and the CPU has 10+ cores or you gave `-md` |
+
+Without `-md` it looks for one draft GGUF next to the model, then in `MTP/` and `../MTP/`; with several in one folder it asks you
+to pick one with `-md`. RAM is the lower of the machine's and a container limit; cores are physical cores.
+
+### The same with llama-server
+
+What tandem-server runs on an RTX 5070 Ti with 64 GB (Qwen4-35B) and an RTX 5090 with 128 GB and 14 cores (the other two):
+
+```
+LLAMA_MTP_DRAFT_VOCAB=100000 LLAMA_MOE_DRAFT_CUT=auto LLAMA_MOE_VRAM_FREQ=auto llama-server \
+  -m models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -md models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  -ngl 99 -c 16384 -cmoe --moe-cache-mib auto -np 1 -lm none \
+  --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 3 -bs -ot '^token_embd\.weight=CUDA0'
+
+LLAMA_MTP_DRAFT_VOCAB=100000 llama-server \
+  -m models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf -md models/qwen38-mtp-outq4_K-expsq4_K.gguf \
+  -ngl 99 -c 16384 -cmoe --moe-cache-mib auto -np 1 -lm none \
+  --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 4 -bs -ot '^token_embd\.weight=CUDA0'
+
+llama-server -m models/gpt-oss-120b-MXFP4.gguf -md models/eagle3-gpt-oss-120b-Q8_0.gguf \
+  -ngl 99 -c 16384 -cmoe --moe-cache-mib auto -np 1 -lm none --spec-type draft-eagle3 --spec-draft-n-max 4
+```
+
+- `--spec-draft-n-max 3` is best on 16–24 GB cards and 6–10 core CPUs; 4 on 32 GB and larger cards.
+- `--spec-draft-sampling probabilistic` keeps sampled output exact (rejection sampling) and acceptance high at the model's
+  default temperature.
+- `-bs` (backend sampling) and the token embedding on the GPU (`-ot ...=CUDA0`; `ROCm0` on AMD) are needed for the MTP head's speed.
+- The Qwen3.8 head was made with `convert_hf_to_gguf.py --mtp` on the original checkpoint (Q8_0), then its output and expert
+  tensors to Q4_K: `llama-quantize --allow-requantize --tensor-type output=q4_K --tensor-type _exps=q4_K qwen38-mtp-q8_0.gguf
+  qwen38-mtp.gguf Q8_0`. That takes it from 3.6 to 1.8 GiB of VRAM with the same acceptance; the freed memory goes to the
+  expert cache.
+
 ## How it works and the flags
 
 How it works: the experts live in host RAM, and the GPU memory left over holds a cache of recently used experts. The experts a token needs that are not in the cache are split between the CPU, which computes its share while the GPU runs the cached ones, and an upload into the cache. The split follows the measured CPU and PCIe speeds, using Strata's rule; while it runs, tandem.cpp tunes the split around the rule and saves the result for the next start (`LLAMA_MOE_SHARE_TUNE`, below).
@@ -13,7 +64,7 @@ Any MoE model whose experts do not fit in VRAM:
 llama-server -m model.gguf -ngl 99 -cmoe --moe-cache-mib auto -lm none -np 1 -c 16384
 ```
 
-- `-cmoe` keeps every expert in host RAM. `--moe-cache-mib auto` gives the GPU memory left after the model, the KV cache and the compute buffers to the expert cache, minus `--moe-cache-margin-mib` (default 512 MiB; a draft model's GPU size is added automatically). A fixed size in MiB also works.
+- `-cmoe` keeps every expert in host RAM. `--moe-cache-mib auto` gives the GPU memory left after the model, the KV cache and the compute buffers to the expert cache, minus `--moe-cache-margin-mib` (default 512 MiB; with a draft model its file size plus 512 MiB, 1 GiB for an EAGLE3 draft, is added automatically; `LLAMA_MOE_DRAFT_EXTRA_MIB` changes that extra). A fixed size in MiB also works.
 - `-lm none` reads the weights into RAM instead of mmapping the file.
 - Warm start: `LLAMA_MOE_HOT_SAVE=hot.txt` saves the experts a session used when the server exits; `LLAMA_MOE_HOT_LIST=hot.txt` loads them into VRAM at the next start (both can point to the same file).
 - `-np 1 -c 16384`: one conversation with a 16k-token context. Without them llama-server opens 4 slots that share a small context, too short for a thinking model. `-c` is the total context; the KV cache comes out of the GPU memory the expert cache would get, so set it to what you need (on Qwen3.8, about 0.7 GiB per extra 16k tokens).
@@ -24,6 +75,10 @@ llama-server -m model.gguf -ngl 99 -cmoe --moe-cache-mib auto -lm none -np 1 -c 
 
 
 ## The launcher (`tandem-run.py`) in detail
+
+The launcher runs `tandem-server` and passes it the model, the draft, the calibrated draft count and your options; tandem-server
+adds the rest (its lines appear in the plan under "tandem-server adds"). With `--server-bin path/to/llama-server` (or a build
+without tandem-server) the launcher passes every flag itself, by the same rules.
 
 ### Reading the plan
 
@@ -75,7 +130,7 @@ The server applies these when the variable is unset (logged at startup); `VAR=0`
 | `LLAMA_MOE_CPU` | `auto` | CPU/GPU split for missed experts (`0..1` = fixed share uploaded) |
 | `LLAMA_MOE_PREFILL_CPU` | `auto` | the split for prompt batches |
 | `LLAMA_MOE_SHARE_TUNE` | `1` | with `LLAMA_MOE_CPU=auto`, decode tries the uploaded share at the rule's ±0.1 in short blocks, moves 0.1 when one side is clearly faster over several trials (v0.5.2), and saves the offset per model, GPUs and cache size, RAM and threads (v0.5.1) |
-| `LLAMA_MOE_TUNE_FILE` | `$XDG_CACHE_HOME/tandem/share-tune.tsv` (else `~/.cache/…`) | where the tuner keeps its offsets; `0`: no file (each start tunes from the rule) |
+| `LLAMA_MOE_TUNE_FILE` | `$XDG_CACHE_HOME/tandem/share-tune.tsv` (else `~/.cache/…`; Windows `%LOCALAPPDATA%\tandem\…`) | where the tuner keeps its offsets; `0`: no file (each start tunes from the rule) |
 | `LLAMA_MOE_CPU_THREADS` | cores − 1 | CPU threads for missed experts |
 | `LLAMA_MOE_CPU_RB`, `LLAMA_MOE_CPU_DOWN_PE` | `64`, `64` | CPU expert job work-item layout |
 | `LLAMA_MOE_STORE_AUTO` | `1` | store mode (below) when `LLAMA_MOE_ARENA_MIB` is unset and either the experts outside VRAM exceed the RAM, or all experts exceed 85% of the RAM and VRAM + the block can hold every one |

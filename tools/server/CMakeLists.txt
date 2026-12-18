@@ -76,3 +76,13 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# tandem-server: llama-server with tandem.cpp's defaults (tandem-main.cpp); same server library and flags
+
+set(TARGET tandem-server)
+
+add_executable(${TARGET} tandem-main.cpp)
+install(TARGETS ${TARGET} RUNTIME)
+
+target_link_libraries(${TARGET} PRIVATE llama-server-impl)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -3,6 +3,59 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## v0.7.3 (2026-12-18)
+
+- **New: `tandem-server`.** The same server as `llama-server` and the same flags, with tandem.cpp's defaults: it reads the
+  model, your GPU memory and RAM, and adds what `tandem-run.py` would (the expert cache when the model does not fit in
+  VRAM, the RAM rules, the MTP head when one is next to the model), but only the flags you did not set. It prints each one
+  with its reason; `--tandem-plan` prints them and the equivalent `llama-server` command without starting. Works on AMD too
+  (`tandem-run.py` is NVIDIA-only for now). `llama-server` keeps llama.cpp's defaults and says so in one line at startup.
+  Same speed as the launcher's command: Qwen4-35B, 16 GB card + 64 GB: 270 tok/s both; RX 7900 XTX 24 GB + 64 GB: 177-179.
+- **Faster long prompts with 16 GB of RAM (Linux).** When the RAM left beside the model is small (under 4 GB), long
+  prompts read Qwen4's n-gram table rows straight from the file instead of through the page cache. Qwen4-35B, 16 GB card +
+  16 GB: 16k-token prompts start in 8.7 s on average (was 12.4, up to 17). Same answers; machines with more RAM are
+  unchanged. `LLAMA_PLE_DIRECT=0` turns it off, `=1` forces it on.
+- If one of the expert cache's internal waits ever lasts over 30 s, the log names it (to find hangs).
+- **Fix: gpt-oss-120b with its EAGLE3 draft ran out of GPU memory on the first request** when the expert cache filled the
+  card (RTX 5090 32 GB). The cache now leaves 1 GB for an EAGLE3 draft's working memory instead of 512 MB.
+- **Fix: builds with CUDA 12.x again** (12.8 failed, issue #7). The batched copy for long prompts now needs CUDA 13; with
+  CUDA 12 the copies go one by one.
+- **Fix: Windows crash with the expert cache (issue #7, patch by the reporter).** On Windows the GPU read the per-layer
+  embedding rows through a host pointer that is not valid on the device there. Linux output is unchanged (byte-identical).
+- **Fix: the core count on multi-die AMD CPUs (issue #9).** A Threadripper 2970WX (24 cores) was counted as 6, so the launcher
+  picked the few-core settings (one draft less, no EAGLE3). It now counts sibling sets from sysfs.
+- **Fix: Qwen4-35B on 6 GB cards ran out of GPU memory on long prompts** (Reddit report: RTX 3060 Laptop 6 GB, 64k context,
+  out of memory at start). The small-card rules started below 6 GB, so 6 GB cards got the settings for bigger cards, and a
+  16k-token prompt crashed the server at any context. 6 GB cards now process prompts 256 tokens at a time (`-ub 256`).
+- **Fix: crashes with the expert cache, the MTP head and a long `-c` (issue #11).** Qwen4-35B + MTP head on a 16 GB card at
+  `-c 163840`: the server ran out of GPU memory after a long prompt (an 8k prompt was enough on our 16 GB card), or
+  crashed later. Three causes, all fixed:
+  - the cache did not leave room for the head's KV cache (320 MiB at that context); it now does;
+  - the head's working memory, which grows during a long prompt, was not handed back before the cache took its memory back;
+  - when the cache had slightly fewer slots to lend for prompts than it wanted, lending switched off entirely, and the next long
+    prompt failed. It now lends what it has when that covers the prompt's buffers, and otherwise processes prompts 512 tokens
+    at a time (slower prompts, no crash; the log says so).
+
+  After a failed allocation the server no longer crashes on the next request. If another program takes the GPU's memory
+  mid-session, the server can still stop with a CUDA out-of-memory error, as llama.cpp does.
+- The launcher now starts `tandem-server` when it is built (it prints tandem-server's plan); `--server-bin llama-server`
+  keeps the full command line.
+- **Qwen4-35B: the MTP head and the model's own MTP layer.** Recent Qwen4 GGUFs carry an MTP layer of their own, but the
+  separate head drafts faster in tandem.cpp (16 GB card: 221 vs 169 tok/s; 8 GB: 112 vs 69; same weights). The launcher
+  therefore keeps the head and offers it in the same download prompt as the model, with one line saying why (`--no-draft`
+  skips it; `--draft gguf` uses the model's own layer). `tandem-server` uses the head when it finds one next to the model,
+  and otherwise drafts with the model's own layer instead of not drafting (it says so, and notes the MTP weights from before
+  Qwen's 2026-12-07 update).
+- **Fix: drafting with the model's own MTP layer (`--spec-type draft-mtp` without `-md`) ran out of GPU memory with the
+  expert cache.** The cache now leaves the same room as for a separate head.
+- On cards under 6 GB, the MTP head is left out unless you give it (`-md`): on 4 GB its memory is worth more as expert cache.
+- The expert-sharing tuner's file is kept in `%LOCALAPPDATA%\tandem\` on Windows.
+- If the GPU waits over 2 s for the CPU's experts, the log says so.
+
+Checked against v0.7.2 on the same machines (Qwen4-35B UD-Q4_K_XL + MTP head, short chats and a 16k-token prompt): same speed
+and correct-answer rate (within 1%) on an RTX 5090, a 16 GB and an 8 GB card, and a GTX 1070 8 GB (Pascal, CUDA 12.9). AMD was
+last measured with v0.7.2; the changes above are not AMD-specific.
+
 ## v0.7.2 (2026-12-15)
 
 - **Fix: long prompts crashed on AMD GPUs.** The automatic expert cache left too little GPU memory for a long prompt's

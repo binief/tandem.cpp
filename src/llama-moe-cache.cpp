@@ -33,8 +33,30 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+
 #include <windows.h>
 #endif
+
+// spin waits for worker threads and copy streams: log once if one lasts over 30 s, so a lost wake-up or a job that never
+// runs shows which wait it is (a hang on cfl1, 2026-12-15: main thread at 100% CPU, every other thread asleep, GPU idle).
+// The clock is read every 1024 turns; a normal wait costs one counter increment per turn.
+struct lc_spin_watch {
+    const char * what; int line; uint32_t n = 0; int64_t t0 = 0; bool warned = false;
+    lc_spin_watch(const char * what, int line) : what(what), line(line) {}
+    void tick() {
+        if ((++n & 1023) != 0) return;
+        const int64_t t = ggml_time_us();
+        if (t0 == 0) { t0 = t; return; }
+        if (!warned && t - t0 > 30000000) {
+            warned = true;
+            LLAMA_LOG_WARN("llama-moe-cache.cpp:%d: spin wait still waiting after 30 s: while (%s)\n", line, what);
+        }
+    }
+    ~lc_spin_watch() {
+        if (warned) LLAMA_LOG_WARN("llama-moe-cache.cpp:%d: spin wait ended after %.1f s\n", line, (ggml_time_us() - t0) / 1e6);
+    }
+};
+#define LC_SPIN_WHILE(cond) do { lc_spin_watch lc_sw_(#cond, __LINE__); while (cond) { lc_sw_.tick(); } } while (0)
 #ifdef __linux__
 #include <pthread.h>
 #include <fcntl.h>
@@ -1514,8 +1536,7 @@ struct moe_arena {
         const std::atomic<int32_t> & c = pend[(size_t) s*n_parts + ip];
         if (c.load(std::memory_order_acquire) > 0) {
             const int64_t t0 = ggml_time_us();
-            while (c.load(std::memory_order_acquire) > 0) {
-            }
+            LC_SPIN_WHILE(c.load(std::memory_order_acquire) > 0);
             t_ready_us.fetch_add(ggml_time_us() - t0, std::memory_order_relaxed);
             n_ready_waits.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1571,16 +1592,14 @@ struct moe_arena {
                 post = slot_of[il2][es2[i]] < 0;
             }
             if (post) {
-                while (done.load(std::memory_order_acquire) < jobs.size()) {
-                }
+                LC_SPIN_WHILE(done.load(std::memory_order_acquire) < jobs.size());
                 clear_failed(filled_prev);
             }
             held = !post;
         }
         if (no_wait) {
             // the readers may still touch the previous layer's
-            while (done.load(std::memory_order_acquire) < jobs.size()) {
-            }
+            LC_SPIN_WHILE(done.load(std::memory_order_acquire) < jobs.size());
         }
         call++;
         n_calls++;
@@ -1748,8 +1767,7 @@ struct moe_arena {
                 return;
             }
             work();
-            while (done.load(std::memory_order_acquire) < jobs.size()) {
-            }
+            LC_SPIN_WHILE(done.load(std::memory_order_acquire) < jobs.size());
             for (int32_t v : filled) {
                 if (bad[v]) {
                     n_fail++;
@@ -1767,8 +1785,7 @@ struct moe_arena {
         if (!touch_only || !no_wait || lst.empty()) {
             return;
         }
-        while (done.load(std::memory_order_acquire) < jobs.size()) {
-        }
+        LC_SPIN_WHILE(done.load(std::memory_order_acquire) < jobs.size());
         jobs.clear();
         for (const auto & le : lst) {
             if (le.first < 0 || parts[le.first].empty()) {
@@ -1988,6 +2005,7 @@ struct llama_moe_cache::impl {
     std::vector<size_t> lend_off;            // [ip] the lending group's bank offsets in bank_buf
     size_t  n_flex_release = 0, n_flex_back = 0, n_flex_evicted = 0;
     bool    fill_all = false;                // store mode: the fill placed every expert in VRAM or the arena
+    size_t  flex_need = 0;                  // the least lending that still works (0: all of flex_bytes): the compute buffers' growth + 512 MiB
     size_t  flex_extra = 0, lend_chunk = 0;  // lent only when the experts are resident (the staging of the prompt copy overlap)
     double  flex_us = 0.0;
 
@@ -2063,6 +2081,17 @@ struct llama_moe_cache::impl {
     size_t n_cpu_experts = 0; // hybrid: missed experts computed by the CPU
     bool   flag_mode = false; // hybrid: the GPU reads the CPU's output from pinned memory after a flag (see hybrid_add)
     size_t n_flag_waits = 0, n_flag_timeouts = 0;
+    size_t n_flag_timeouts_logged = 0;
+    // the GPU gave up waiting 2 s for the CPU's share (its output is then wrong for that layer): say so when it happens
+    // (1st, 2nd, 4th, 8th, ...), not only at exit
+    void flag_timeouts_check(int32_t il) {
+        if (n_flag_timeouts > n_flag_timeouts_logged) {
+            if (n_flag_timeouts >= 2*n_flag_timeouts_logged) {
+                LLAMA_LOG_WARN("llama_moe_cache: the GPU waited over 2 s for the CPU's experts (layer %d), %zu times so far\n", il, n_flag_timeouts);
+            }
+            n_flag_timeouts_logged = n_flag_timeouts;
+        }
+    }
     double t_flag_wait_us = 0.0;
     size_t n_cpu_pairs   = 0; // hybrid: (token, expert) pairs computed by the CPU
     double t_cpu_us      = 0.0;
@@ -2186,7 +2215,7 @@ struct llama_moe_cache::impl {
     size_t  n_tune_trials = 0, n_tune_moves = 0;
     // a move needs two trials of evidence (one trial moved back and forth on DS4.1 128 GB: spans differ 3-7% at
     // random); the offset is saved per setup (model, GPUs, cache size, RAM, threads) in tune_file and the next start begins
-    // there with rare trials (LLAMA_MOE_TUNE_FILE=<path>, =0 no file; default $XDG_CACHE_HOME/tandem/share-tune.tsv)
+    // there with rare trials (LLAMA_MOE_TUNE_FILE=<path>, =0 no file; default $XDG_CACHE_HOME/tandem/share-tune.tsv, Windows %LOCALAPPDATA%\\tandem)
     // v0.5.2 stability (fresh runs of one binary: 0 to 4 moves, IQ4_XS 46-50.6 tok/s): the rule's share is held during a trial
     // (it moved under the arms: 194 changes in one run), arms are compared cycle by cycle (paired, so drift cancels) and a win
     // must beat 2 standard errors as well as tune_margin; a move back to the previous offset needs 3, and after two reversals
@@ -2779,8 +2808,10 @@ struct llama_moe_cache::impl {
         // the VRAM share is staged through the arena's (pinned) slots, a layer at a time: O_DIRECT reads at the drive's rate and
         // DMA uploads (through the mapping: ~1.1 GB/s of page faults on pcbox1); the slots are released after the uploads
         auto wait_reads = [&] {
+            lc_spin_watch sw("arena->done < arena->jobs.size()", __LINE__);
             while (arena->done.load(std::memory_order_acquire) < arena->jobs.size()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
+                sw.tick();
             }
         };
         size_t nv = 0, bv = 0;
@@ -2980,7 +3011,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
-            const std::map<ggml_backend_dev_t, size_t> & dev_budget, size_t flex_size_req = 0, size_t flex_extra_req = 0) :
+            const std::map<ggml_backend_dev_t, size_t> & dev_budget, size_t flex_size_req = 0, size_t flex_extra_req = 0, size_t flex_need_req = 0) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(llama_moe_cache_n_layers(model)) {
         n_model_layers = (int32_t) model.layers.size();
         has_hot = llama_moe_cache_has_hot(model);
@@ -3242,6 +3273,7 @@ struct llama_moe_cache::impl {
             vmm_chunk   = fchunk && vmm_remap ? fchunk(devices[0].buft) : 0;
             if (vmm_chunk > 0) {
                 flex_bytes = flex_size_req;
+                flex_need  = std::min(flex_need_req, flex_size_req);
                 flex_extra = std::min(flex_extra_req, size - flex_size_req);
             } else {
                 vmm_remap = nullptr;
@@ -4371,8 +4403,7 @@ struct llama_moe_cache::impl {
         }
         const int64_t t0 = ggml_time_us();
         la_cancel.store(true, std::memory_order_release);
-        while (la_busy.load(std::memory_order_acquire)) {
-        }
+        LC_SPIN_WHILE(la_busy.load(std::memory_order_acquire));
         la_cancel.store(false, std::memory_order_relaxed);
         t_la_wait_us += ggml_time_us() - t0;
     }
@@ -4517,8 +4548,7 @@ struct llama_moe_cache::impl {
             fq_issue();
             n_fq_self++;
         }
-        while ((st = fq_st.load(std::memory_order_acquire)) == 2) {
-        }
+        LC_SPIN_WHILE((st = fq_st.load(std::memory_order_acquire)) == 2);
         if (st == 3) {
             if (host) ggml_backend_synchronize(fq_backend); else ggml_backend_event_wait(be, fq_ev);
             fq_st.store(0, std::memory_order_release);
@@ -4692,8 +4722,7 @@ struct llama_moe_cache::impl {
         pool_epoch.fetch_add(1, std::memory_order_acq_rel);
         pool_fn(0);
         const int n = (int) helpers.size();
-        while (pool_done.load(std::memory_order_acquire) < n) {
-        }
+        LC_SPIN_WHILE(pool_done.load(std::memory_order_acquire) < n);
         if (ph) {
             const int nt = (int) helpers.size() + 1;
             int64_t emax = 0, lmax = 0;
@@ -4710,14 +4739,15 @@ struct llama_moe_cache::impl {
         if (guest) {
             // a guest that saw the phase active is still inside pool_fn: wait for it before the next phase reuses pool_fn
             pool_active.store(false, std::memory_order_seq_cst);
-            while (guest_in.load(std::memory_order_seq_cst) != 0) {
-            }
+            LC_SPIN_WHILE(guest_in.load(std::memory_order_seq_cst) != 0);
         }
     }
 
     // the calling thread works on the running CPU job's phases until the job is done (LLAMA_MOE_CPU_GUEST)
     void pool_help() {
+        lc_spin_watch sw("!job_done (pool_help)", __LINE__);
         while (!job_done.load(std::memory_order_acquire)) {
+            sw.tick();
             if (!pool_active.load(std::memory_order_seq_cst)) {
                 continue;
             }
@@ -4731,8 +4761,7 @@ struct llama_moe_cache::impl {
     }
 
     void wait_cpu() {
-        while (!job_done.load(std::memory_order_acquire)) {
-        }
+        LC_SPIN_WHILE(!job_done.load(std::memory_order_acquire));
     }
 
     // skip slots need the CUDA/HIP MMVQ kernel (it gives 0 for them); other backends keep the zero slots
@@ -5090,6 +5119,7 @@ struct llama_moe_cache::impl {
             }
             f[2] = 0;
             n_flag_timeouts = std::max<size_t>(n_flag_timeouts, f[3]);
+            flag_timeouts_check(il);
         }
 
         // device plan: the device chose the slots (in the answer area); the misses (the zero slot) are the CPU's, exactly as
@@ -5267,8 +5297,7 @@ struct llama_moe_cache::impl {
         n_pr_cpu += l.cpu_experts.size();
         was.clear();
         pr_stop.store(true, std::memory_order_release);
-        while (pr_running.load(std::memory_order_acquire)) {
-        }
+        LC_SPIN_WHILE(pr_running.load(std::memory_order_acquire));
         pr_stop.store(false, std::memory_order_relaxed);
         pr_chunks.clear();
         const int32_t k = pred[0], n = pred[1];
@@ -5963,8 +5992,10 @@ struct llama_moe_cache::impl {
     }
 
     void fetch_wait_helper() {
+        lc_spin_watch sw("fh_busy", __LINE__);
         while (fh_busy.load(std::memory_order_acquire)) {
             std::this_thread::yield();
+            sw.tick();
         }
     }
 
@@ -6190,8 +6221,10 @@ struct llama_moe_cache::impl {
         if (!bank_buf) {
             return;
         }
+        size_t need_min = flex_need > 0 ? flex_need : flex_bytes;
         if (experts_resident() || stream_reads_ok()) {
             flex_bytes += flex_extra;   // the staging buffers of the overlap / layer streaming
+            need_min   += flex_extra;
         }
         const size_t chunk = lend_chunk;
         uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(bank_buf.get());
@@ -6258,10 +6291,18 @@ struct llama_moe_cache::impl {
             covered/1048576.0, flex_bytes/1048576.0, lend_keep_min, std::max(lend_keep_floor, lend_keep_min/2));
         lend_keep_min = std::max(lend_keep_floor, lend_keep_min/2);
         }
-        if (covered < flex_bytes) {
-            LLAMA_LOG_WARN("%s: slot lending: only %.0f of %.0f MiB can be lent, off\n", __func__, covered/1048576.0, flex_bytes/1048576.0);
+        // short of the wanted headroom (a long -c leaves a small cache: Qwen4-35B, 16 GB card, -c 163840: 4224 of 4332 MiB, issue #11):
+        // still lent when it covers the compute buffers' growth + 512 MiB; else off, and llama_context keeps prompts at the small ubatch
+        if (covered < need_min) {
+            LLAMA_LOG_WARN("%s: slot lending: only %.0f of %.0f MiB can be lent (%.0f needed), off\n", __func__,
+                covered/1048576.0, flex_bytes/1048576.0, need_min/1048576.0);
             lend_grps.clear();
             return;
+        }
+        if (covered < flex_bytes) {
+            LLAMA_LOG_WARN("%s: slot lending: %.0f of %.0f MiB can be lent (less headroom for prompt temporaries)\n", __func__,
+                covered/1048576.0, flex_bytes/1048576.0);
+            flex_bytes = covered;
         }
         for (const lend_grp & lg : lend_grps) {
             LLAMA_LOG_INFO("%s: slot lending: group %d lends slots %d-%d of %d\n", __func__, lg.ig, lg.keep, groups[lg.ig].n_slots - 1, groups[lg.ig].n_slots);
@@ -6863,6 +6904,7 @@ struct llama_moe_cache::impl {
             }
             f[2] = 0;
             n_flag_timeouts = std::max<size_t>(n_flag_timeouts, f[3]);
+            flag_timeouts_check(il);
         }
 
         size_t n_hit = 0;
@@ -7091,8 +7133,7 @@ struct llama_moe_cache::impl {
             if (preread && lh.la_pred != nullptr && il + 1 < (int32_t) layers.size() && layers[il + 1].ig == l.ig) {
                 // the previous pre-read may still read the list
                 pr_stop.store(true, std::memory_order_release);
-                while (pr_running.load(std::memory_order_acquire)) {
-                }
+                LC_SPIN_WHILE(pr_running.load(std::memory_order_acquire));
                 pr_stop.store(false, std::memory_order_relaxed);
                 const layer & ln = layers[il + 1];
                 const int32_t * sm = g.lru.slot_map[il + 1];
@@ -7598,6 +7639,12 @@ struct llama_moe_cache::impl {
         } else if (const char * h = getenv("HOME"); h && *h) {
             tune_file = std::string(h) + "/.cache/tandem/share-tune.tsv";
         }
+#if defined(_WIN32)
+        // Windows usually sets neither (issue #7): %LOCALAPPDATA%\tandem, as llama.cpp's cache directory
+        else if (const char * la = getenv("LOCALAPPDATA"); la && *la) {
+            tune_file = std::string(la) + "\\tandem\\share-tune.tsv";
+        }
+#endif
         std::string k = model.desc() + " " + std::to_string(model.size() >> 20) + " MiB";
         for (const device & d : devices) {
             if (d.host_bytes > 0) {
@@ -8333,8 +8380,7 @@ struct llama_moe_cache::impl {
             // LLAMA_MOE_CPU_AFTER_UP: start after the layer's uploads are done
             const int64_t tw = ggml_time_us();
             int st;
-            while ((st = up_state.load(std::memory_order_acquire)) == 0) {
-            }
+            LC_SPIN_WHILE((st = up_state.load(std::memory_order_acquire)) == 0);
             if (st == 1) {
                 ggml_backend_event_synchronize(up_ev);
             }
@@ -8660,8 +8706,8 @@ struct llama_moe_cache::impl {
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
-        const std::map<ggml_backend_dev_t, size_t> & dev_budget, size_t flex_size, size_t flex_extra) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, dev_budget, flex_size, flex_extra)) {
+        const std::map<ggml_backend_dev_t, size_t> & dev_budget, size_t flex_size, size_t flex_extra, size_t flex_need) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, dev_budget, flex_size, flex_extra, flex_need)) {
 }
 
 bool llama_moe_cache::flex_ok(ggml_backend_buffer_type_t buft) {

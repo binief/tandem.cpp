@@ -6,7 +6,9 @@
     python3 tandem-run.py --model qwen3.8 --dry-run  # print the plan only
 
 Steps: detect hardware -> resolve model -> choose flags (each with a reason) -> calibrate once per
-machine+model (cached in ~/.cache/tandem/) -> launch llama-server in the foreground.
+machine+model (cached in ~/.cache/tandem/) -> launch the server in the foreground.
+With tandem-server (the default when it is built) the server picks the flags itself and the launcher passes only the
+model, the draft, the calibrated draft count and your options; with llama-server (older builds) it passes every flag.
 Stdlib only. Linux + NVIDIA for now; hardware access sits behind detect_*() and Backend so others can be added.
 """
 import argparse, glob, hashlib, json, os, re, shlex, shutil, signal, struct, subprocess, sys, time
@@ -41,7 +43,7 @@ REGISTRY = {
         "model_include": "gpt-oss-120b-mxfp4*.gguf",
         "model_file": "gpt-oss-120b-MXFP4.gguf",
         "model_gib": 59,
-        "draft_repo": "ggml-org/gpt-oss-120b-GGUF",   # TODO(main): confirm the repo that hosts the EAGLE3 draft
+        "draft_repo": "ggml-org/gpt-oss-120b-GGUF",
         "draft_include": "eagle3-gpt-oss-120b-Q8_0.gguf",
         "draft_file": "eagle3-gpt-oss-120b-Q8_0.gguf",
         "draft_gib": 0.8,
@@ -61,10 +63,17 @@ REGISTRY["qwen4-35b"] = {
     "draft_include": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "draft_file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "draft_gib": 1.9,
+    "draft_why": "the MTP head drafts tokens: ~1.7x faster decode than without, and 1.3-1.6x faster than the GGUF's own MTP layer in tandem.cpp",
     "draft_min_vram_gib": 6,   # 4 GB cards: the head's VRAM is worth more as expert cache (52.7 vs 48.2 tok/s)
     # unsloth replaced the head in place after Qwen's 2026-12-07 MTP weight update (same name and size; ~16-18% faster
     # decode, NOTES 2026-12-14). sha256 of the pre-update file, to tell users who downloaded it before then:
     "draft_stale_sha256": {"397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89": "the 2026-12-05 head (before Qwen's 12-07 MTP update)"},
+    # The GGUFs carry their own MTP layer (blk.40): uploads from 2026-12-09 on (unsloth UD-*, ISTA-DASLab GSQ-RCO) the updated
+    # weights, earlier downloads the pre-12-07 ones. The separate head is still used: it drafts faster in tandem.cpp (same
+    # weights: 221 vs 169 tok/s on 16 GB, 112 vs 69 on 8 GB, NOTES 2026-12-18); --draft gguf uses the layer.
+    # Fingerprint = FNV-1a 64 of blk.40.nextn.enorm.weight (F32), see gguf_mtp_fp().
+    "mtp_fp_current": "9181cb8636906810",
+    "mtp_fp_stale": {"f102b983229b5157": "the MTP weights from before Qwen's 2026-12-07 update"},
 }
 REGISTRY["qwen4-35b-iq4xs"] = dict(REGISTRY["qwen4-35b"], title="Qwen4-35B-A3B UD-IQ4_XS + MTP head",
                                    match=re.compile(r"qwen4-35b.*iq4_xs", re.I), model_include="UD-IQ4_XS/*",
@@ -107,7 +116,7 @@ def detect_gpus():
 
 
 def detect_cores():
-    """Physical cores: unique (physical id, core id) pairs in /proc/cpuinfo, honouring the affinity mask."""
+    """Physical cores: unique sibling sets in sysfs (else (physical id, core id) pairs in /proc/cpuinfo), honouring the affinity mask."""
     try:
         allowed = os.sched_getaffinity(0)
     except AttributeError:
@@ -128,7 +137,17 @@ def detect_cores():
                 model = v
     except OSError:
         pass
-    n = len(pairs) or max(1, (len(allowed) if allowed else os.cpu_count() or 2) // 2)
+    # sysfs sibling sets first: multi-die AMD parts repeat "core id" across dies under one "physical id" (Threadripper
+    # 2970WX: 6 pairs for 24 cores, issue #9)
+    sets = set()
+    for c in (allowed if allowed is not None else range(os.cpu_count() or 0)):
+        for f in ("core_cpus_list", "thread_siblings_list"):
+            try:
+                sets.add(open(f"/sys/devices/system/cpu/cpu{c}/topology/{f}").read().strip())
+                break
+            except OSError:
+                continue
+    n = len(sets) or len(pairs) or max(1, (len(allowed) if allowed else os.cpu_count() or 2) // 2)
     return n, model
 
 
@@ -256,6 +275,80 @@ def gguf_info(path):
     return info
 
 
+def _gguf_tensors(f):
+    """(kv, {name: (n_elements, type, offset)}, data_start) of an open GGUF; raises on a malformed header."""
+    if f.read(4) != b"GGUF":
+        raise ValueError("not a GGUF")
+    _ver, nt, nkv = struct.unpack("<IQQ", f.read(20))
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def rstr():
+        n, = struct.unpack("<Q", f.read(8))
+        return f.read(n).decode("utf-8", "replace")
+
+    def rval(t):
+        if t in (4, 5, 10, 11):
+            return struct.unpack({4: "<I", 5: "<i", 10: "<Q", 11: "<q"}[t], f.read(sizes[t]))[0]
+        if t in sizes:
+            f.seek(sizes[t], 1)
+            return None
+        if t == 8:
+            return rstr()
+        if t == 9:
+            et, n = struct.unpack("<IQ", f.read(12))
+            if et in sizes:
+                f.seek(n * sizes[et], 1)
+            else:
+                for _ in range(n):
+                    rval(et)
+            return None
+        raise ValueError(t)
+
+    kv = {}
+    for _ in range(nkv):
+        k = rstr()
+        t, = struct.unpack("<I", f.read(4))
+        kv[k] = rval(t)
+    tens = {}
+    for _ in range(nt):
+        name = rstr()
+        nd, = struct.unpack("<I", f.read(4))
+        cnt = 1
+        for d in struct.unpack(f"<{nd}Q", f.read(8 * nd)):
+            cnt *= d
+        typ, off = struct.unpack("<IQ", f.read(12))
+        tens[name] = (cnt, typ, off)
+    al = kv.get("general.alignment") or 32
+    return kv, tens, (f.tell() + al - 1) // al * al
+
+
+def gguf_mtp_fp(path):
+    """(n MTP layers, fingerprint) of a model's own MTP layers: FNV-1a 64 (hex) of the F32 bytes of its nextn.enorm weight,
+    looked for in every shard. (0, None) without MTP layers or when unreadable; (n, None) when the tensor is not F32."""
+    n_mtp = 0
+    for i, sp in enumerate(shard_files(path)):
+        try:
+            with open(sp, "rb") as f:
+                kv, tens, start = _gguf_tensors(f)
+                if i == 0:
+                    arch = kv.get("general.architecture")
+                    n_mtp = kv.get(f"{arch}.nextn_predict_layers") or 0
+                    if not n_mtp:
+                        return 0, None
+                for name, (cnt, typ, off) in tens.items():
+                    if name.endswith("nextn.enorm.weight"):
+                        if typ != 0 or cnt > (1 << 20):
+                            return n_mtp, None
+                        f.seek(start + off)
+                        h = 0xcbf29ce484222325
+                        for b in f.read(cnt * 4):
+                            h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+                        return n_mtp, f"{h:016x}"
+        except (OSError, struct.error, ValueError, UnicodeDecodeError):
+            return n_mtp, None
+    return n_mtp, None
+
+
 def shard_files(path):
     """All shards of a split GGUF given the first one (…-00001-of-0000N.gguf), else [path]."""
     m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
@@ -278,6 +371,7 @@ class Model:
         self.key = None          # registry key
         self.path = None         # first shard
         self.draft = None        # draft/head file or None
+        self.embedded_mtp = None # the GGUF's own MTP layers are used instead of a head: "current", "unknown" or "pending" (download)
         self.size = 0            # bytes of all shards
         self.draft_size = 0
         self.info = {}
@@ -364,6 +458,15 @@ def resolve_model(args):
             m.path = os.path.join(models_dir(args), e["model_file"])
         if args.no_draft:
             m.draft = None
+        elif args.draft == "gguf":
+            m.embedded_mtp = embedded_mtp_state(m, e)
+            if not m.embedded_mtp:
+                sys.exit("tandem-run: --draft gguf: the model file has no MTP layer; drop --draft to use the separate head")
+            m.notes.append({"current": "--draft gguf: drafting with the GGUF's own MTP layer (updated weights); the separate head is faster",
+                            "stale": "--draft gguf: drafting with the GGUF's own MTP layer, which has the weights from before Qwen's "
+                                     "2026-12-07 update; the separate head is faster",
+                            "unknown": "--draft gguf: drafting with the GGUF's own MTP layer; the separate head is faster",
+                            "pending": "--draft gguf: drafting with the downloaded GGUF's own MTP layer"}[m.embedded_mtp])
         elif args.draft:
             m.draft = os.path.abspath(os.path.expanduser(args.draft))
         else:
@@ -386,6 +489,22 @@ def resolve_model(args):
     return m
 
 
+def embedded_mtp_state(m, e):
+    """The model's own MTP layers (--draft gguf): "current" (the updated weights), "stale" (from before Qwen's 2026-12-07
+    update), "unknown" (weights the launcher does not know), "pending" (the registry file is still to be downloaded), or None
+    (no MTP layers)."""
+    if e.get("kind") != "qwen4-mtp":
+        return None
+    if not os.path.exists(m.path):
+        return "pending" if any(x[0] == "model" for x in m.missing) else None
+    n, fp = gguf_mtp_fp(m.path)
+    if not n:
+        return None
+    if fp in e.get("mtp_fp_stale", {}):
+        return "stale"
+    return "current" if fp == e.get("mtp_fp_current") else "unknown"
+
+
 def offer_downloads(m, hw, args):
     if not m.missing:
         return
@@ -393,6 +512,8 @@ def offer_downloads(m, hw, args):
     say("Missing files:")
     for what, repo, inc, gib in m.missing:
         say(f"  {what}: hf download {repo} --include '{inc}' --local-dir {models_dir(args)}   (~{gib:g} GiB)")
+        if what == "draft" and m.entry and m.entry.get("draft_why"):
+            say(f"    ({m.entry['draft_why']}; --no-draft to skip it)")
     free = hw.disk_free_gib
     if free is not None and free < tot + 2:
         sys.exit(f"tandem-run: need ~{tot:g} GiB but only {free:.0f} GiB is free in {models_dir(args)}. "
@@ -418,6 +539,10 @@ def offer_downloads(m, hw, args):
     if m.entry:   # re-resolve sizes now that the files exist
         m.size = files_size(shard_files(m.path))
         m.info = gguf_info(m.path)
+        if m.embedded_mtp == "pending":
+            m.embedded_mtp = embedded_mtp_state(m, m.entry)
+            if not m.embedded_mtp:
+                sys.exit("tandem-run: --draft gguf: the downloaded GGUF has no MTP layer; rerun without --draft to use the separate head")
         if m.draft and os.path.exists(m.draft):
             m.draft_size = os.path.getsize(m.draft)
 
@@ -451,7 +576,98 @@ def draft_rule_qwen(hw):
     return 4, "48 GB-class card and more than 10 cores"
 
 
+def is_tserver(server_bin):
+    return os.path.basename(server_bin or "").startswith("tandem-server")
+
+
+def ram_notes(p, hw, m, args):
+    """Warnings and notes about RAM, the SSD and the kernel (both modes; the server does not print these)."""
+    ram, size_gib = hw.ram_gib, m.size / GiB
+    build = getattr(args, "build", "unknown")
+    if ram < size_gib * 0.6:
+        p.warnings.append(f"RAM ({ram:.0f} GiB) is much smaller than the model ({size_gib:.0f} GiB): most experts are streamed from "
+                          "the SSD, so the drive sets the speed (DeepSeek-V4.1 on 64 GB: ~12 tok/s from a PCIe 4.0 drive, ~8 from a "
+                          "DRAM-less one).")
+    elif ram < size_gib + 8 and m.entry and m.entry["kind"] == "qwen4-mtp" and ram >= size_gib - 10:
+        p.notes.append("about 11 GiB of the file is the n-gram embedding table, read on demand: the experts and the rows in use "
+                       "fit in RAM (Q4_K_XL ran 4/4 long prompts on 32 GB); the first requests are slower while it warms")
+    elif ram < size_gib + 8:
+        p.notes.append("the model is larger than RAM: experts are read from the SSD, speed depends on the SSD; "
+                       "the first requests are slower while the cache warms")
+    kv = re.match(r"(\d+)\.(\d+)", hw.kernel or "")
+    if ram < size_gib + 8 and kv and (int(kv[1]), int(kv[2])) < (6, 1):
+        p.notes.append("older kernels reclaim mapped model pages poorly; expect slow loads below model size + 8 GiB of RAM")
+    if ram < size_gib + 8 and build == "old":
+        p.warnings.append("this build predates the low-RAM fixes; expect very slow loads below model + 8 GiB of RAM; update tandem.cpp")
+
+
+
+def choose_flags_tserver(hw, m, args, calib=None):
+    """tandem-server adds the tuning flags itself (same rules); the launcher keeps what only it knows."""
+    p = Plan()
+    p.build = getattr(args, "build", "unknown")
+    kind = m.entry["kind"] if m.entry else None
+    p.add(["-m", m.path], "model" + (f" ({m.entry['title']})" if m.entry else " (generic rules, no registry entry)"))
+    if m.draft and kind == "gptoss-eagle3" and hw.cores < 10 and not args.draft:
+        p.reasons.append(("(no EAGLE3)", f"only {hw.cores} cores: EAGLE3 makes verification cost more CPU than it saves (--draft to use it)"))
+        p.add("--spec-type none", "no EAGLE3 below 10 cores")
+    elif m.draft:
+        p.add(["-md", m.draft], "draft for this model")
+        n, why = None, None
+        if kind == "qwen38-mtp":
+            n, why = draft_rule_qwen(hw)
+        elif kind == "gptoss-eagle3" and hw.cores >= 10:
+            n, why = (3, "cards <= 24 GB") if hw.vram_gib <= 24.5 else (4, "larger cards")
+        if n:
+            if calib and calib.get("draft_n"):
+                n, why = calib["draft_n"], "from calibration (%s)" % calib.get("date", "?")
+                p.add(f"--spec-draft-n-max {n}", why)
+            p.draft_n = n
+    elif m.embedded_mtp:
+        p.reasons.append(("(MTP layer in the GGUF)", "tandem-server drafts with the model's own MTP layer: no separate head"))
+    elif getattr(args, "small_card_no_draft", False):
+        p.add("--spec-type none", f"{hw.vram_gib:.0f} GiB card: the head's VRAM is worth more as expert cache (measured 52.7 vs 48.2 tok/s); --draft to try it")
+    elif args.no_draft:
+        p.add("--spec-type none", "--no-draft")
+    if args.ctx_given:
+        p.add(f"-c {args.ctx}", "--ctx")
+    ram_notes(p, hw, m, args)
+    # emulating a smaller machine: tandem-server's rules follow TANDEM_ASSUME_*; the margin and thread count as below
+    for k, key in (("vram", "vram_gib"), ("ram", "ram_gib"), ("cores", "cores")):
+        if k in hw.emulated:
+            p.set_env(f"TANDEM_ASSUME_{key.upper()}", str(hw[key]), f"emulating {k}: tandem-server plans for it")
+    if "vram" in hw.emulated:
+        diff = int((hw.real["vram_gib"] - hw.vram_gib) * 1024)
+        if diff > 0:
+            dm = 256 if hw.vram_gib < 8 else 512
+            p.add(f"--moe-cache-margin-mib {diff + dm}", f"emulating a {hw.vram_gib:.0f} GiB card: keep {diff} MiB unused + the default {dm}")
+    if "cores" in hw.emulated and hw.cores < hw.real["cores"]:
+        p.set_env("LLAMA_MOE_CPU_THREADS", str(max(1, hw.cores - 1)), f"emulating {hw.cores} cores")
+        p.add(f"-t {hw.cores} -tb {hw.cores}", f"emulating {hw.cores} cores")
+    if args.fast:
+        p.set_env("LLAMA_MOE_TAIL_SKIP", "7", "APPROXIMATE (--fast): skips low-ranked missed experts")
+    p.add(["--port", str(args.port), "--host", args.host], "listen address")
+    if args.extra:
+        p.add(shlex.split(args.extra), "--extra")
+    return p
+
+
+def server_plan(argv, env):
+    """tandem-server's own plan lines (--tandem-plan), or None."""
+    if not os.path.exists(argv[0]):
+        return None
+    try:
+        r = subprocess.run(argv + ["--tandem-plan"], env=env, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (r.stderr or "") + (r.stdout or "")
+    i = out.find("tandem-server: defaults")
+    return out[i:].rstrip().splitlines()[1:] if i >= 0 else None
+
+
 def choose_flags(hw, m, args, calib=None):
+    if is_tserver(args.server_bin):
+        return choose_flags_tserver(hw, m, args, calib)
     p = Plan()
     p.build = getattr(args, "build", "unknown")
     ram, vram, cores = hw.ram_gib, hw.vram_gib, hw.cores
@@ -483,6 +699,8 @@ def choose_flags(hw, m, args, calib=None):
         p.add(f"-c {args.ctx}", "context" + ("" if args.ctx_given else " (default 16384; KV per 16k tokens: Qwen3.8 ~0.7 GiB, Qwen4-35B ~0.5 GiB)"))
     if small:
         p.add("-ub 256", f"{vram:.0f} GiB card: the 512-token prompt batch needs ~1 GiB of compute buffer; 256 needs ~0.1 and keeps the cache")
+    elif kind == "qwen4-mtp" and vram < 6.5:
+        p.add("-ub 256", f"{vram:.0f} GiB card: with 512-token prompt batches a 16k prompt runs out of memory (GTX 1070 held to 6 GB, any context)")
 
     # load mode
     if ram >= size_gib + 12:
@@ -492,21 +710,7 @@ def choose_flags(hw, m, args, calib=None):
     if ram < size_gib + 8:
         p.add("--cache-ram 0", f"RAM {ram:.0f} GiB < model {size_gib:.0f} + 8 GiB: the 8 GiB prompt cache would evict experts")
     build = getattr(args, "build", "unknown")
-    if ram < size_gib * 0.6:
-        p.warnings.append(f"RAM ({ram:.0f} GiB) is much smaller than the model ({size_gib:.0f} GiB): most experts are streamed from "
-                          "the SSD, so the drive sets the speed (DeepSeek-V4.1 on 64 GB: ~12 tok/s from a PCIe 4.0 drive, ~8 from a "
-                          "DRAM-less one).")
-    elif ram < size_gib + 8 and m.entry and m.entry["kind"] == "qwen4-mtp" and ram >= size_gib - 10:
-        p.notes.append("about 11 GiB of the file is the n-gram embedding table, read on demand: the experts and the rows in use "
-                       "fit in RAM (Q4_K_XL ran 4/4 long prompts on 32 GB); the first requests are slower while it warms")
-    elif ram < size_gib + 8:
-        p.notes.append("the model is larger than RAM: experts are read from the SSD, speed depends on the SSD; "
-                       "the first requests are slower while the cache warms")
-    kv = re.match(r"(\d+)\.(\d+)", hw.kernel or "")
-    if ram < size_gib + 8 and kv and (int(kv[1]), int(kv[2])) < (6, 1):
-        p.notes.append("older kernels reclaim mapped model pages poorly; expect slow loads below model size + 8 GiB of RAM")
-    if ram < size_gib + 8 and build == "old":
-        p.warnings.append("this build predates the low-RAM fixes; expect very slow loads below model + 8 GiB of RAM; update tandem.cpp")
+    ram_notes(p, hw, m, args)
 
     # container / emulated RAM limits: builds before the low-RAM fixes look at physical RAM, not the cgroup limit.
     # Newer builds read the cgroup limit themselves, so the overrides are only set for old/unknown builds.
@@ -518,10 +722,14 @@ def choose_flags(hw, m, args, calib=None):
             p.set_env("LLAMA_PLE_GPU_COPY", "0", "older builds only (newer ones read the cgroup limit): RAM limit is below the model + 8 GiB")
 
     # speculative decoding
-    if m.draft and kind == "qwen4-mtp":
+    if (m.draft or m.embedded_mtp) and kind == "qwen4-mtp":
         p.set_env("LLAMA_MTP_DRAFT_VOCAB", "100000", "MTP head draws from the 100k most common tokens (cheaper output matmul)")
-        p.add(["--spec-type", "draft-mtp", "-md", m.draft, "--spec-draft-sampling", "probabilistic"],
-              "MTP head; probabilistic draft sampling keeps sampled output exact")
+        if m.draft:
+            p.add(["--spec-type", "draft-mtp", "-md", m.draft, "--spec-draft-sampling", "probabilistic"],
+                  "MTP head; probabilistic draft sampling keeps sampled output exact")
+        else:
+            p.add(["--spec-type", "draft-mtp", "--spec-draft-sampling", "probabilistic"],
+                  "the GGUF's own MTP layer drafts (no separate head); probabilistic draft sampling keeps sampled output exact")
         p.add("--spec-draft-n-max 3", "3 drafts")
         p.set_env("LLAMA_MOE_DRAFT_CUT", "auto", "one draft less when the expert cache holds < 50% of the experts (Qwen4-35B: 2 drafts +2-8% there)")
         p.set_env("LLAMA_MOE_VRAM_FREQ", "auto", "evict by use count when the experts outside VRAM exceed half the RAM (Qwen4-35B, 16 GB of RAM, 3-7 GB cache: +12-22%; neutral on a 4 GB laptop)")
@@ -594,7 +802,7 @@ def build_command(hw, args, plan):
     return wrap + argv, env
 
 
-def print_plan(hw, m, plan, argv, env, calib_state):
+def print_plan(hw, m, plan, argv, env, calib_state, args=None):
     say("== Hardware ==")
     ram = f"{hw.ram_gib:.0f} GiB" + (f" (cgroup limit; MemTotal {hw.ram_total_gib:.0f})" if hw.ram_cgroup_gib and hw.ram_cgroup_gib < hw.ram_total_gib else "")
     say(f"  GPU    {hw.gpu} #{hw.gpu_index}, {hw.vram_gib:.0f} GiB, sm_{hw.cc.replace('.', '')}, PCIe gen{hw.pcie_gen} x{hw.pcie_width}"
@@ -608,6 +816,8 @@ def print_plan(hw, m, plan, argv, env, calib_state):
     say(f"  {m.path}  ({m.size / GiB:.1f} GiB{'' if os.path.exists(m.path) else ', not downloaded'})")
     if m.draft:
         say(f"  draft: {m.draft}  ({m.draft_size / GiB:.1f} GiB)")
+    elif m.embedded_mtp:
+        say("  draft: the GGUF's own MTP layer")
     say(f"  server build: {getattr(plan, 'build', '?')}")
     say("== Plan ==")
     for what, why in plan.reasons:
@@ -616,6 +826,16 @@ def print_plan(hw, m, plan, argv, env, calib_state):
         say(f"  note: {n}")
     for w in plan.warnings:
         say(f"  WARNING: {w}")
+    i = next((k for k, a in enumerate(argv) if is_tserver(a)), None)   # after a systemd-run / taskset wrapper
+    if i is not None:
+        sp = server_plan(argv[i:], env)
+        if sp is None:
+            say("  (tandem-server not found or failed: it adds the rest of the flags when it starts)")
+        else:
+            say("  -- tandem-server adds:")
+            for line in sp:
+                if not line.strip().startswith("same as:"):
+                    say("  " + line)
     say(f"== Calibration: {calib_state} ==")
     say("== Command ==")
     envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items())
@@ -628,7 +848,7 @@ def print_plan(hw, m, plan, argv, env, calib_state):
 # ----------------------------------------------------------------------------------------------
 def calib_key(hw, m, args):
     parts = [hw.gpu, str(hw.real["vram_gib"] if not hw.emulated else hw.vram_gib), f"{hw.ram_gib:.0f}", str(hw.cores), str(hw.pcie_gen),
-             m.path and os.path.basename(m.path), str(m.size), os.path.basename(m.draft or ""), str(m.draft_size),
+             m.path and os.path.basename(m.path), str(m.size), os.path.basename(m.draft or ("mtp-in-gguf" if m.embedded_mtp else "")), str(m.draft_size),
              args.server_bin and f"{os.path.getsize(args.server_bin) if os.path.exists(args.server_bin) else 0}:"
                                  f"{int(os.path.getmtime(args.server_bin)) if os.path.exists(args.server_bin) else 0}",
              str(args.ctx), "fast" if args.fast else ""]
@@ -763,14 +983,23 @@ def calibrate(hw, m, args, plan, env_argv_fn):
 
 
 # ----------------------------------------------------------------------------------------------
+def default_server_bin():
+    for c in (os.environ.get("TANDEM_SERVER"), shutil.which("tandem-server"), "./build/bin/tandem-server",
+              shutil.which("llama-server"), "./build/bin/llama-server"):
+        if c and os.path.exists(c):
+            return c
+    return "./build/bin/tandem-server"
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="registry name (%s) or a path to a .gguf" % ", ".join(REGISTRY))
     ap.add_argument("--model-path", help="local file for a registry entry (e.g. your own quant)")
-    ap.add_argument("--draft", help="draft/MTP/EAGLE3 file (overrides the registry's)")
+    ap.add_argument("--draft", help="draft/MTP/EAGLE3 file (overrides the registry's); 'gguf': Qwen4's own MTP layer in the model file (slower than the head)")
     ap.add_argument("--no-draft", action="store_true", help="no speculative decoding")
     ap.add_argument("--models-dir", default="~/tandem-models", help="where downloads go and registry files are looked up")
-    ap.add_argument("--server-bin", default=os.environ.get("TANDEM_SERVER") or shutil.which("llama-server") or "./build/bin/llama-server")
+    ap.add_argument("--server-bin", default=default_server_bin(),
+                    help="tandem-server (default when built) or llama-server (the launcher then passes every flag)")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--ctx", type=int, default=None, help="total context (default 16384)")
@@ -870,7 +1099,7 @@ def main(argv=None):
         return 0
     offer_downloads(m, hw, args)
     if not os.path.exists(args.server_bin):
-        sys.exit(f"tandem-run: llama-server not found at {args.server_bin}; build it (cmake, see README) or pass --server-bin")
+        sys.exit(f"tandem-run: server not found at {args.server_bin}; build tandem-server (cmake, see README) or pass --server-bin")
     if not args.no_calibrate and (args.calibrate or (calib is None and plan.draft_n)):
         say("== Calibrating (one-off per machine+model; ~ a few model loads) ==")
         res = calibrate(hw, m, args, plan, mk)

@@ -788,6 +788,7 @@ llama_context::llama_context(
             }
         }
         size_t flex_req = 0, flex_extra = 0;   // flex_extra: the staging buffers, lent only when the experts are resident
+        size_t flex_need = 0;                  // the least lending that works: the compute buffers' growth + 512 MiB
         size_t prompt_reserve = 0;              // kept free for prompt temporaries where slot lending is not possible (below)
         if (cparams.moe_cache_size == SIZE_MAX) {
             // auto: the compute buffers of the worst-case graphs first (without the cache: its graph differs only by views and
@@ -826,6 +827,7 @@ llama_context::llama_context(
                     // reserve does not count: half the difference, at least 512 MiB (Qwen3.8 at ubatch 8192 ran out of memory on a
                     // 16k prompt with 64 MiB). Lent only while a prompt runs, so the margin costs decode nothing
                     flex_req = big > small + ((size_t) 256 << 20) ? big - small + std::max<size_t>((big - small)/2, (size_t) 512 << 20) : 0;
+                    flex_need = flex_req > 0 ? big - small + ((size_t) 512 << 20) : 0;
                     // LLAMA_MOE_OVERLAP (default on): two staging buffers of the largest expert range for the overlapped prompt
                     // copies, lent with the rest; a second backend (stream) and four events on the GPU
                     const char * ov = getenv("LLAMA_MOE_OVERLAP");
@@ -996,7 +998,17 @@ llama_context::llama_context(
         }
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                moe_cache_dev_budget, flex_req, flex_extra);
+                moe_cache_dev_budget, flex_req, flex_extra, flex_need);
+            if (flex_ub > 0 && moe_cache->flex_size() == 0) {
+                // slot lending was sized in but did not happen (too few slots: a long -c leaves a small cache): the full ubatch's
+                // compute buffers would find no room and the first long prompt fails (issue #11). Prompts run in ubatches of
+                // flex_ub tokens instead, whose buffers are the ones reserved now
+                LLAMA_LOG_WARN("%s: MoE cache slot lending off: prompts in ubatches of %u tokens (was %u); a smaller -c or -ub "
+                    "leaves room for larger ones\n", __func__, flex_ub, cparams.n_ubatch);
+                cparams.n_ubatch = flex_ub;
+                flex_ub = 0;
+                reserve_ub = 0;
+            }
             if (!cparams.op_offload) {
                 moe_cache->disable_prefill_share();
             }

@@ -915,10 +915,16 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
+// tandem.cpp: the live backend contexts, for ggml_backend_cuda_pool_trim (a draft model's context has its own pools)
+static std::mutex                                     g_cuda_ctx_mtx;
+static std::unordered_set<ggml_backend_cuda_context *> g_cuda_ctxs;
+
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    std::lock_guard<std::mutex> lk(g_cuda_ctx_mtx);
+    g_cuda_ctxs.insert(this);
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1041,6 +1047,10 @@ static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    {
+        std::lock_guard<std::mutex> lk(g_cuda_ctx_mtx);
+        g_cuda_ctxs.erase(this);
+    }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -3247,6 +3257,7 @@ static __global__ void k_get_rows_host_iq4_nl(const char * w, const size_t nb1, 
 
 static int ggml_cuda_gated_norm_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 static int ggml_cuda_norm_mul_q8_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+static void * ggml_backend_cuda_host_ptr_device(const void * p);
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -3609,12 +3620,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 memcpy(&ne0, dst->op_params + 4, sizeof(ne0));
                 const ggml_tensor * ids = dst->src[0];
                 const int64_t n = ggml_nelements(ids);
+                // the device address of the table: for memory registered with cudaHostRegister it differs from the host address
+                // where cudaDevAttrCanUseHostPointerForRegisteredMem is 0 (seen on a Pascal card under Windows/WDDM)
+                const void * w = ggml_backend_cuda_host_ptr_device((const void *) (uintptr_t) p);
+                if (w == nullptr) {
+                    w = (const void *) (uintptr_t) p;
+                }
                 if ((ggml_type) dst->op_params[6] == GGML_TYPE_IQ4_NL) {
-                    k_get_rows_host_iq4_nl<<<n, 128, 0, ctx.stream()>>>((const char *) (uintptr_t) p, (size_t) nb1, (int64_t) ne0,
+                    k_get_rows_host_iq4_nl<<<n, 128, 0, ctx.stream()>>>((const char *) w, (size_t) nb1, (int64_t) ne0,
                         (const int32_t *) ids->data, (float *) dst->data, dst->nb[1]);
                     break;
                 }
-                get_rows_cuda((const void *) (uintptr_t) p, (ggml_type) dst->op_params[6], (const int32_t *) ids->data, dst->data, GGML_TYPE_F32,
+                get_rows_cuda(w, (ggml_type) dst->op_params[6], (const int32_t *) ids->data, dst->data, GGML_TYPE_F32,
                     (int64_t) ne0, (size_t) nb1, (size_t) nb1*n, (size_t) nb1*n,
                     n, 1, 1, sizeof(int32_t), n*sizeof(int32_t), n*sizeof(int32_t),
                     dst->nb[1], dst->nb[2], dst->nb[3], ctx.stream());
@@ -3804,19 +3821,28 @@ static bool ggml_backend_cuda_gather_copy(ggml_backend_t backend, int n, void * 
 // tandem.cpp: drop the backend's memory pools (their physical memory goes back to the device; they grow again on demand).
 // Between graphs nothing holds a pool allocation. The MoE cache's lent slots are mapped again after a prompt batch whose
 // temporaries grew the pool (pcbox1 5090, Qwen3.8 at ubatch 4096: the slots could not be mapped back without this)
+// Every context on the device: a draft model's (MTP head) context processes the same prompt with its own pools, and its growth
+// left no room after the slots were mapped back (Qwen4-35B + MTP head, 16 GB card, -c 163840: out of memory at the first decode
+// after an 8k prompt, issue #11). The contexts run one after another (speculative decoding), and the device is synchronized first
 static void ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
+    const int device = ((ggml_backend_cuda_context *) backend->context)->device;
+    ggml_cuda_set_device(device);
     CUDA_CHECK(cudaDeviceSynchronize());
-    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
-        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-            ctx->pools[d][s].reset();
+    std::lock_guard<std::mutex> lk(g_cuda_ctx_mtx);
+    for (ggml_backend_cuda_context * ctx : g_cuda_ctxs) {
+        if (ctx->device != device) {
+            continue;
         }
-    }
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                ctx->pools[d][s].reset();
+            }
+        }
 #ifdef USE_CUDA_GRAPH
-    // captured graphs hold the addresses of pool temporaries: capture them again
-    ctx->cuda_graphs.clear();
+        // captured graphs hold the addresses of pool temporaries: capture them again
+        ctx->cuda_graphs.clear();
 #endif
+    }
 }
 
 #if defined(GGML_USE_HIP) && !defined(cudaMemcpyDefault)
@@ -3832,7 +3858,7 @@ static void ggml_backend_cuda_copy_ptr_async(ggml_backend_t backend, void * dst,
 }
 
 // tandem.cpp: n copies (device, pinned or pageable host sources: UVA) to device memory on the backend's stream in one call
-// (cudaMemcpyBatchAsync, CUDA 12.8+, preferring overlap with compute; else one cudaMemcpyAsync each). The MoE layer
+// (cudaMemcpyBatchAsync, CUDA 13+, preferring overlap with compute; else one cudaMemcpyAsync each). The MoE layer
 // streaming queues ~1000 copies a layer: one at a time they filled the queue and blocked the issuing thread
 static void ggml_backend_cuda_copy_batch_async(ggml_backend_t backend, size_t n, void * const * dst, const void * const * src, const size_t * size) {
     if (n == 0) {
@@ -3840,7 +3866,9 @@ static void ggml_backend_cuda_copy_batch_async(ggml_backend_t backend, size_t n,
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    // CUDA 13+ only: a CUDA 12.9 build on a GTX 1080 Ti (driver 580) locked up the driver on the first long prompt with
+    // the batched copy, and ran clean without it (2026-12-16). CUDA 12 builds copy one at a time
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
     static const bool batch_off = getenv("GGML_CUDA_NO_MEMCPY_BATCH") != nullptr;
     if (!batch_off) {
         cudaMemcpyAttributes attr = {};
