@@ -7,6 +7,7 @@
 #   tandem-<tag>-win-cuda-13-x64.zip   RTX 20 series (Turing) and newer, CUDA 13.5 (NVIDIA driver 580 or newer)
 #   tandem-<tag>-win-cuda-12-x64.zip   GTX 10 series (Pascal) and newer, CUDA 12.9 (driver 570 or newer); one zip for mixed cards
 #   cudart-...-win-cuda-<n>-x64.zip    NVIDIA's runtime DLLs (cudart, cublas, cublasLt): unpack next to the exe
+#   (the tandem zip carries Microsoft's Visual C++ runtime DLLs itself)
 #
 # Adapted from llama.cpp's .github/workflows/release.yml (windows-cuda job, MIT).
 
@@ -120,6 +121,13 @@ jobs:
           mkdir $name
           Copy-Item build\bin\llama-server.exe, build\bin\tandem-server.exe $name
           Copy-Item build\bin\*.dll $name
+          # the Visual C++ runtime next to the exe (Microsoft's redistributable files): without it a PC with an older runtime
+          # (14.32 on a GTX 1060 PC) fails at start with 0xC0000005; 14.4x needed (2026-12-18)
+          $vs = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
+          $rd = Get-ChildItem $vs -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          Copy-Item "$($rd.FullName)\x64\Microsoft.VC143.CRT\msvcp140*.dll", "$($rd.FullName)\x64\Microsoft.VC143.CRT\vcruntime140*.dll" $name
+          Copy-Item "$($rd.FullName)\x64\Microsoft.VC143.OpenMP\vcomp140.dll" $name
+          if (-not (Test-Path "$name\vcruntime140.dll") -or -not (Test-Path "$name\vcomp140.dll")) { throw "VC runtime DLLs not found under $vs" }
           Copy-Item LICENSE $name
           7z a "$name.zip" ".\$name\*"
           $rt = "cudart-tandem-$tag-win-cuda-${{ matrix.label }}-x64"
